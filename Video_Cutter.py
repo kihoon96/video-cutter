@@ -106,6 +106,7 @@ DEFAULT_OUT = documents_dir() / "VideoCutter Clips" if FROZEN else HERE / "clips
 VIDEO_EXT = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v")
 WIN_BEFORE, WIN_AFTER = 10.0, 50.0       # 주소에 t= 가 있을 때 받는 범위
 WIN_DEFAULT_LEN = 60.0                    # 받기 시작만 적었을 때 길이
+LONG_VIDEO = 300.0                        # 이보다 긴 영상을 '전체'로 열면 경고
 
 
 # ============================================================ 공통 도구
@@ -1008,6 +1009,7 @@ class Timeline(QWidget):
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.dur, self.pos, self.a, self.b, self.drag = 1, 0, 0, 1, None
+        self.offset = 0.0          # 구간만 불러온 경우: 눈금에 원본 시간 표시
         self.v0, self.v1 = 0, 1
         self.hx = None
 
@@ -1063,7 +1065,7 @@ class Timeline(QWidget):
                 p.setPen(QPen(QColor("#3a3d45"), 1))
                 p.drawLine(QPointF(x, ry - 6), QPointF(x, ry))
                 p.setPen(QColor(MUTED))
-                lbl = fmt_t(t)
+                lbl = fmt_t(t + self.offset)
                 lbl = lbl[:-3] if step >= 1 else lbl[:-1]
                 if x + 4 + p.fontMetrics().horizontalAdvance(lbl) <= x1 + self.M:
                     p.drawText(QPointF(x + 4, ry - 8), lbl)
@@ -1103,7 +1105,7 @@ class Timeline(QWidget):
         if self.hx is not None and not self.drag and x0 <= self.hx <= x1:
             p.setPen(QPen(QColor(255, 255, 255, 60), 1))
             p.drawLine(QPointF(self.hx, ty0), QPointF(self.hx, ty1))
-            tl = fmt_t(self.ms_of(self.hx) / 1000)
+            tl = fmt_t(self.ms_of(self.hx) / 1000 + self.offset)
             fm = p.fontMetrics()
             tw = fm.horizontalAdvance(tl) + 10
             bx = min(max(self.hx - tw / 2, x0), x1 - tw)
@@ -1562,6 +1564,27 @@ class VideoEditor(QMainWindow):
         T.addWidget(self.ed_url, 1)
         self.b_get = btn("열기", self.load_url, "스트리밍으로 열기 (Enter)", primary=True)
         T.addWidget(self.b_get)
+        T.addSpacing(6)
+        T.addWidget(lab("시작", "mut"))
+        self.ed_start = QLineEdit("0")
+        self.ed_start.setObjectName("tcEdit")
+        self.ed_start.setFixedWidth(78)
+        self.ed_start.setToolTip("불러올 시작 지점 (83 또는 1:23). 주소의 t= 값이 자동으로 들어갑니다.")
+        self.ed_start.returnPressed.connect(self.load_url)
+        T.addWidget(self.ed_start)
+        T.addWidget(lab("길이", "mut"))
+        self.sp_len = QSpinBox()
+        self.sp_len.setRange(0, 7200)
+        self.sp_len.setSingleStep(10)
+        self.sp_len.setSuffix(" 초")
+        self.sp_len.setSpecialValueText("전체")
+        self.sp_len.setFixedWidth(78)
+        self.sp_len.setValue(int(self.st.get("load_len", 0)))
+        self.sp_len.setToolTip("시작부터 불러올 분량. 전체 = 영상 전체 (긴 영상은 구간만 불러오면 빠름)")
+        self.sp_len.valueChanged.connect(lambda v: (self.st.update(load_len=v), save_settings(self.st)))
+        T.addWidget(self.sp_len)
+        self.ed_url.textChanged.connect(self.url_changed)
+        T.addSpacing(6)
         T.addWidget(btn("파일", self.open_file, "로컬 영상 열기", ico="folder"))
         T.addSpacing(10)
         T.addWidget(lab("저장 화질", "mut"))
@@ -1952,9 +1975,14 @@ class VideoEditor(QMainWindow):
             return self.set_status("ffmpeg 없음: py -3 -m pip install imageio-ffmpeg", "err")
         if not has_ytdlp():
             return self.install_ytdlp()
-        t = url_time(url)
-        if self.pending is None and t is not None:
-            self.pending = (t, None)
+        start = parse_t(self.ed_start.text().strip() or "0")
+        if start is None or start < 0:
+            self.ed_start.setFocus()
+            return self.set_status("시작 시간 형식: 83 또는 1:23", "warn")
+        self.load_req = (url, start, self.sp_len.value())
+        lj = getattr(self, "last_j", None)
+        if lj and lj[0] == url and lj[1] == self.chk_snd.isChecked() and time.time() - lj[2] < 1800:
+            return self.stream_ready(0, url, lj[3])        # 방금 정보를 받은 같은 영상이면 다시 묻지 않음
         js, jsargs = js_runtime()
         fmt = ("18/b[height<=480][acodec!=none][vcodec!=none][protocol^=http]" if self.chk_snd.isChecked() else
                "bv*[height<=720][vcodec^=avc1][protocol^=http]/b[height<=720][protocol^=http]/18/b")
@@ -2002,9 +2030,14 @@ class VideoEditor(QMainWindow):
             hint = " → py -3 -m pip install -U yt-dlp 후 다시 시도"
         self.set_status(f"{what} 실패: " + (self.dl_tail[-1] if self.dl_tail else f"코드 {code}") + hint, "err")
 
-    def stream_ready(self, code, url):
-        j = None
-        for line in self.dl_lines:
+    def url_changed(self, text):
+        """주소를 붙여넣으면 t= 값을 시작 칸에 (없으면 0)"""
+        t = url_time(text.strip()) if is_url(text.strip()) else None
+        if is_url(text.strip()):
+            self.ed_start.setText(fmt_t(t).removesuffix(".00") if t else "0")
+
+    def stream_ready(self, code, url, j=None):
+        for line in ([] if j else self.dl_lines):
             try:
                 j = json.loads(line)
                 break
@@ -2012,6 +2045,18 @@ class VideoEditor(QMainWindow):
                 pass
         if code != 0 or not j:
             return self.dl_fail(code, "스트리밍 준비")
+        self.last_j = (url, self.chk_snd.isChecked(), time.time(), j)
+        _u, start, length = getattr(self, "load_req", (url, 0.0, 0))
+        dur = float(j.get("duration") or 0)
+        if dur and start >= dur:
+            self.ed_start.setFocus()
+            return self.set_status(f"시작 시간이 영상 길이({fmt_t(dur)})보다 깁니다", "warn")
+        if length > 0:
+            return self.load_section(url, j, start, min(start + length, dur) if dur else start + length)
+        if dur > LONG_VIDEO and not self.ask_full_load(dur, start):
+            return
+        if start > 0 and self.pending is None:
+            self.pending = (start, None)
         furl = j.get("url") or next((f.get("url") for f in (j.get("requested_formats") or []) if f.get("url")), None)
         if not furl:
             return self.fallback_preview(url)
@@ -2022,6 +2067,60 @@ class VideoEditor(QMainWindow):
         self.fell_back = False
         self.start_media("stream", url, QUrl(furl), info, j.get("title") or video_id(url) or url)
         QTimer.singleShot(15000, lambda u=url: self.stream_watchdog(u))
+
+    def ask_full_load(self, dur, start):
+        """5분 넘는 영상을 전체로 열려 할 때: 경고하고 시작·길이 입력으로 안내. 전체로 열면 True"""
+        box = QMessageBox(self)
+        box.setWindowTitle("긴 영상")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(f"{fmt_t(dur).split('.')[0]} 길이의 영상입니다. 전체를 불러오면 오래 걸릴 수 있어요.")
+        box.setInformativeText("· 한두 장면만 필요하면  →  구간만: 위쪽 [시작]·[길이]를 정하고 다시 열기\n"
+                               "· 여러 장면을 자를 거면  →  전체: 한 번만 기다리면 계속 자를 수 있어요")
+        part = box.addButton("구간만 불러오기", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("전체 불러오기", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(part)
+        box.exec()
+        if box.clickedButton() is not part:
+            return True
+        if self.sp_len.value() == 0:
+            self.sp_len.setValue(60)
+        self.flash_load_fields()
+        self.set_status("시작·길이를 확인하고 [열기]", "warn")
+        return False
+
+    def flash_load_fields(self):
+        hl = f"border: 2px solid {C_WARN};"
+        for w in (self.ed_start, self.sp_len):
+            w.setStyleSheet(hl)
+        self.ed_start.setFocus()
+        self.ed_start.selectAll()
+        QTimer.singleShot(4000, lambda: [w.setStyleSheet("") for w in (self.ed_start, self.sp_len)])
+
+    def load_section(self, url, j, s, e):
+        """긴 영상: 시작~끝 구간만 720p로 받아 미리보기 (타임라인·IN/OUT은 원본 시간 기준, 내보내기는 저장 화질로 다시 받음)"""
+        CACHE.mkdir(parents=True, exist_ok=True)
+        key = cache_key(url, s, e, "p720")
+        out = CACHE / f"{key}.mp4"
+        title = j.get("title") or video_id(url) or url
+        self.src_maxh = max([int(f.get("height") or 0) for f in (j.get("formats") or [])] + [int(j.get("height") or 0)])
+
+        def go(code=0):
+            if not out.exists():
+                return self.dl_fail(code, "구간 불러오기")
+            info = probe(self.ff, out)
+            self.q_reason = f"{fmt_t(s)} – {fmt_t(e)} 구간만 불러옴"
+            self.fell_back = True                 # 로컬 파일이라 스트리밍 감시 불필요
+            if self.pending and self.pending[0] is not None and s <= self.pending[0] <= e:
+                pass
+            else:
+                self.pending = None
+            self.start_media("stream", url, QUrl.fromLocalFile(str(out)), info, title, badge="SECTION", offset=s)
+            self.set_status(f"{fmt_t(s)} – {fmt_t(e)} 구간을 불러왔습니다 (원본 길이 {fmt_t(float(j.get('duration') or 0)).split('.')[0]})", "ok")
+        if out.exists():
+            return go()
+        js, jsargs = js_runtime()
+        self.run_ytdlp(ytdlp_args(url, s, e, 720, CACHE / f"{key}.%(ext)s", self.ffdir, jsargs),
+                       f"구간 불러오는 중  {fmt_t(s)} – {fmt_t(e)}", go)
 
     def stream_watchdog(self, url):
         if self.mode == "stream" and self.src == url and not self.got_frame and not self.fell_back:
@@ -2104,21 +2203,25 @@ class VideoEditor(QMainWindow):
             return self.set_status("영상 정보를 읽지 못했습니다: " + path, "err")
         self.start_media("file", path, QUrl.fromLocalFile(path), info, Path(path).name)
 
-    def start_media(self, mode, src, media, info, title, badge=None, crop=None):
-        """mode: file = 로컬 파일에서 바로 자름 / stream = 유튜브(내보낼 때 구간만 저장 화질로 받음)"""
-        self.mode, self.src, self.info, self.offset = mode, src, info, 0.0
+    def start_media(self, mode, src, media, info, title, badge=None, crop=None, offset=0.0):
+        """mode: file = 로컬 파일에서 바로 자름 / stream = 유튜브(내보낼 때 구간만 저장 화질로 받음)
+        offset: 구간만 불러온 경우 그 구간의 원본 시작 시간(초). 타임라인 0 = 원본 offset초"""
+        self.mode, self.src, self.info, self.offset = mode, src, info, float(offset)
         self.src_url = src if mode == "stream" else ""
         self.got_frame = False
         self.view.img = None
         self.view.set_video_size(info["w"], info["h"])
         self.view.overlay.set_norm(crop or self.st["crop"])
         dur = int(info["dur"] * 1000)
+        self.tl.offset = self.offset
         self.tl.set_dur(dur)
         self.tl.pos = 0
         a, b = 0, dur
         if self.pending:
             ps, pe = self.pending
             if ps is not None:
+                ps -= self.offset
+                pe = pe - self.offset if pe is not None else None
                 a = int(min(max(ps, 0), info["dur"]) * 1000)
                 b = int(min(pe if pe is not None else ps + 8, info["dur"]) * 1000)
             self.pending = None
@@ -2139,7 +2242,8 @@ class VideoEditor(QMainWindow):
         self.lb_title.setStyleSheet(f"color:{TEXT}; font-weight:600;")
         self.lb_meta.setText(f"{info['w']}×{info['h']}  ·  {info['fps']:.0f}fps")
         self.update_quality()
-        self.lb_dur.setText("/ " + fmt_t(info["dur"]))
+        self.lb_dur.setText("/ " + fmt_t(self.offset + info["dur"]))
+        self.lb_now.setText(fmt_t(self.offset + a / 1000))
         self.set_status("불러옴 — 구간을 고르고 내보내세요 (I / O)", "ok")
         self.set_enabled_edit(True)
         self.view.setFocus()
@@ -2443,6 +2547,8 @@ class VideoEditor(QMainWindow):
         if self.player:
             self.player.pause()
         a, b = self.tl.a / 1000, self.tl.b / 1000
+        if self.mode == "stream":                # 구간만 불러온 경우 원본 시간으로
+            a, b = a + self.offset, b + self.offset
         norm = self.view.overlay.norm()
         gw = self.cb_gw.currentText()
         gw = int(gw) if gw.isdigit() else 0
