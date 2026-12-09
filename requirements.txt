@@ -1,0 +1,4 @@
+PyQt6>=6.7
+yt-dlp[default]
+yt-dlp-ejs
+imageio-ffmpeg
