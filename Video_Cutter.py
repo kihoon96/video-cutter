@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -238,6 +239,10 @@ def parse_t(v):
     v = str(v).strip().lower()
     if not v:
         return None
+    v = v.replace("시간", "h").replace("분", "m").replace("초", "s")
+    if re.fullmatch(r"\d+(\s+\d+(\.\d+)?){1,2}", v):          # '1 23' / '1 02 03' → 콜론처럼
+        v = ":".join(v.split())
+    v = re.sub(r"\s+", "", v)
     try:
         if ":" in v:
             parts = [float(x) for x in v.split(":")]
@@ -546,6 +551,10 @@ QLabel#mut {{ color: {MUTED}; }}
 QLabel#dim {{ color: {DIM}; font-size: 11px; }}
 QLabel#brand {{ font-size: 13px; font-weight: 700; }}
 QLabel#tc {{ font-family: "Cascadia Mono", Consolas, monospace; font-size: 20px; font-weight: 600; color: {TEXT}; }}
+QLineEdit#tcNow {{ font-family: "Cascadia Mono", Consolas, monospace; font-size: 20px; font-weight: 600; color: {TEXT};
+    background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 1px 4px; }}
+QLineEdit#tcNow:hover {{ border-color: {LINE}; }}
+QLineEdit#tcNow:focus {{ background: #0f1013; border-color: {ACCENT}; }}
 QLabel#tcs {{ font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; color: {MUTED}; }}
 QLabel#big {{ font-family: "Cascadia Mono", Consolas, monospace; font-size: 18px; font-weight: 600; }}
 QLabel#qwarn {{ background: #3a2f17; color: {C_WARN}; border: 1px solid #5a4620; border-radius: 4px; padding: 1px 7px; font-size: 11px; font-weight: 600; }}
@@ -645,6 +654,45 @@ class FrameStyler(QObject):
             obj.setProperty("_vc_framed", True)
             win_frame(obj)
         return False
+
+
+class TimeEdit(QLineEdit):
+    """현재 시간 표시 겸 입력칸: 평소엔 재생 위치를 보여 주고, 클릭해서 시간을 적고 Enter → jump(초)"""
+
+    def __init__(self, jump):
+        super().__init__("0:00.00")
+        self.setObjectName("tcNow")
+        self.jump = jump
+        self.shown = "0:00.00"
+        self.setToolTip("시간을 적고 Enter → 그 지점으로 이동 + 주변을 구간으로 (T)\n예: 1:23 · 83 · 1분23초 · 1 23")
+        self.returnPressed.connect(self.go)
+
+    def setText(self, t):
+        self.shown = t
+        if not self.hasFocus():            # 적는 중에는 재생 위치로 덮어쓰지 않음
+            super().setText(t)
+
+    def go(self):
+        t = parse_t(self.text())
+        self.clearFocus()
+        if t is None:
+            super().setText(self.shown)
+            return self.jump(None)
+        self.jump(t)
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        QTimer.singleShot(0, self.selectAll)
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        super().setText(self.shown)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.clearFocus()
+            return
+        super().keyPressEvent(e)
 
 
 class ResizeWatch(QObject):
@@ -1444,6 +1492,7 @@ class Timeline(QWidget):
 class ClipPanel(QFrame):
     """현재 저장 폴더의 자른 MP4/GIF 목록 + 플레이어"""
     TW, TH = 104, 58
+    thumb_ready = pyqtSignal(str, str, str, float)      # 파일 경로, 키, 썸네일 경로, 길이
 
     def __init__(self, owner):
         super().__init__()
@@ -1512,7 +1561,8 @@ class ClipPanel(QFrame):
         self.list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.list.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.list.currentItemChanged.connect(lambda it, _p: it and self.play(it.data(Qt.ItemDataRole.UserRole)))
+        self.list.currentItemChanged.connect(lambda it, _p: it and self.play(it.data(Qt.ItemDataRole.UserRole), auto=self.auto))
+        self.auto = True
         self.list.itemDoubleClicked.connect(lambda it: self.owner.load_clip(it.data(Qt.ItemDataRole.UserRole)))
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self.menu)
@@ -1528,9 +1578,10 @@ class ClipPanel(QFrame):
         self.mp.setLoops(QMediaPlayer.Loops.Infinite)
         self.mp.positionChanged.connect(self.vid_pos)
         self.mp.durationChanged.connect(lambda d: self.sl.setRange(0, d))
-        self.mp.playbackStateChanged.connect(
-            lambda st: self.b_pp.setIcon(icon("pause" if st == QMediaPlayer.PlaybackState.PlayingState else "play", TEXT, 18)))
+        self.mp.playbackStateChanged.connect(self.vid_state)
         self.movie = None
+        self.thumb_busy = False
+        self.thumb_ready.connect(self.thumb_done)
         self.watch = QFileSystemWatcher(self)
         self.watch.directoryChanged.connect(lambda _d: self.deb.start(600))
         self.deb = QTimer(self)
@@ -1605,7 +1656,10 @@ class ClipPanel(QFrame):
         if keep:
             for i in range(self.list.count()):
                 if self.list.item(i).data(Qt.ItemDataRole.UserRole) == keep:
+                    # 저장 직후·폴더 변경 때 고른 클립은 첫 화면만 (자동 재생하면 메인 미리보기가 멈춤)
+                    self.auto = False
                     self.list.setCurrentRow(i)
+                    self.auto = True
                     break
         QTimer.singleShot(0, self.next_thumb)
 
@@ -1627,38 +1681,73 @@ class ClipPanel(QFrame):
         return f"{f.name}\n{f.suffix[1:].upper()}  ·  {st.st_size / 1048576:.1f}MB{dur}  ·  {when}"
 
     def next_thumb(self):
-        if not self.queue:
+        """썸네일은 백그라운드에서 하나씩 (예전엔 화면 스레드에서 ffmpeg를 돌려 메인 미리보기가 0.3~0.6초씩 멈췄음)"""
+        if self.thumb_busy or not self.queue:
             return
-        it, f = self.queue.pop(0)
+        _it, f = self.queue.pop(0)
         try:
             k = self.key(f)
+        except OSError:
+            return QTimer.singleShot(0, self.next_thumb)
+        self.thumb_busy = True
+        ff = self.owner.ff
+        threading.Thread(target=self.make_thumb, args=(ff, str(f), k), daemon=True).start()
+
+    def make_thumb(self, ff, f, k):
+        tp, dur = "", 0.0
+        try:
             tdir = CACHE / "thumbs"
             tdir.mkdir(parents=True, exist_ok=True)
-            tp = tdir / (hashlib.md5(k.encode("utf-8")).hexdigest() + ".jpg")
-            dur = 0.0
-            ff = self.owner.ff
+            tpp = tdir / (hashlib.md5(k.encode("utf-8")).hexdigest() + ".jpg")
             if ff:
-                r = subprocess.run([ff, "-hide_banner", "-y", "-ss", "0.3", "-i", str(f), "-frames:v", "1",
+                r = subprocess.run([ff, "-hide_banner", "-y", "-ss", "0.3", "-i", f, "-frames:v", "1",
                                     "-vf", f"scale={self.TW * 2}:{self.TH * 2}:force_original_aspect_ratio=decrease,"
-                                           f"pad={self.TW * 2}:{self.TH * 2}:(ow-iw)/2:(oh-ih)/2:color=0x0b0c0e", str(tp)],
+                                           f"pad={self.TW * 2}:{self.TH * 2}:(ow-iw)/2:(oh-ih)/2:color=0x0b0c0e", str(tpp)],
                                    capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
                 m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", r.stderr)
                 if m:
                     dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-            self.meta[k] = (str(tp) if tp.exists() else "", dur)
-            if tp.exists():
-                it.setIcon(QIcon(str(tp)))
-            it.setText(self.item_text(f))
-        except (OSError, RuntimeError):
+            tp = str(tpp) if tpp.exists() else ""
+        except (OSError, RuntimeError, ValueError):
             pass
+        try:
+            self.thumb_ready.emit(f, k, tp, dur)
+        except RuntimeError:          # 창이 닫힌 뒤
+            pass
+
+    def thumb_done(self, f, k, tp, dur):
+        self.thumb_busy = False
+        self.meta[k] = (tp, dur)
+        for i in range(self.list.count()):
+            it = self.list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == f:
+                if tp:
+                    it.setIcon(QIcon(tp))
+                try:
+                    it.setText(self.item_text(Path(f)))
+                except OSError:
+                    pass
+                break
         QTimer.singleShot(0, self.next_thumb)
+
+    def vid_state(self, st):
+        playing = st == QMediaPlayer.PlaybackState.PlayingState
+        self.b_pp.setIcon(icon("pause" if playing else "play", TEXT, 18))
+        if playing:                               # 클립을 보면 메인 미리보기는 잠시 멈춤 (한 번에 하나만 재생)
+            mp = getattr(self.owner, "player", None)
+            if mp and mp.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                mp.pause()
+
+    def pause_video(self):
+        if self.mp.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.mp.pause()
 
     def stop(self):
         self.mp.stop()
         if self.movie:
             self.movie.stop()
 
-    def play(self, path):
+    def play(self, path, auto=True):
         self.stop()
         self.cur = path
         if not path or not Path(path).exists():
@@ -1678,14 +1767,16 @@ class ClipPanel(QFrame):
             self.stack.setCurrentWidget(self.gif)
             self.sl.setRange(0, max(0, self.movie.frameCount() - 1))
             self.movie.start()
-            self.b_pp.setIcon(icon("pause", TEXT, 18))
+            if not auto:
+                self.movie.setPaused(True)
+            self.b_pp.setIcon(icon("pause" if auto else "play", TEXT, 18))
         else:
             self.movie = None
             self.gif.clear()
             self.vw.clear()
             self.stack.setCurrentWidget(self.vw)
             self.mp.setSource(QUrl.fromLocalFile(path))
-            self.mp.play()
+            self.mp.play() if auto else self.mp.pause()      # pause = 첫 화면만 보여 줌
 
     def toggle(self):
         if self.stack.currentWidget() is self.gif and self.movie:
@@ -1708,10 +1799,18 @@ class ClipPanel(QFrame):
             self.mp.setPosition(v)
 
     def vid_frame(self, f):
+        if not self.isVisible():
+            return
         img = f.toImage()
         if not img.isNull():
-            self.vw.setPixmap(QPixmap.fromImage(img).scaled(self.stack.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                                                            Qt.TransformationMode.SmoothTransformation))
+            dpr = self.devicePixelRatioF()
+            sz = img.size().scaled(self.stack.size() * dpr, Qt.AspectRatioMode.KeepAspectRatio)
+            pm = QPixmap.fromImage(img.scaled(sz, Qt.AspectRatioMode.KeepAspectRatio,
+                                              Qt.TransformationMode.FastTransformation if
+                                              self.mp.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                                              else Qt.TransformationMode.SmoothTransformation))
+            pm.setDevicePixelRatio(dpr)
+            self.vw.setPixmap(pm)
 
     def vid_pos(self, p):
         if not self.sl.isSliderDown():
@@ -1774,7 +1873,8 @@ class ClipPanel(QFrame):
         m.exec(self.list.mapToGlobal(pos))
 
 
-SHORTCUTS = [("Space / K", "재생 · 정지"), ("J / L", "1초 뒤로 · 앞으로"), ("← / →", "1프레임"), ("Shift + ← / →", "1초"),
+SHORTCUTS = [("Space / K", "재생 · 정지"), ("← / →", "5초 뒤로 · 앞으로 (유튜브처럼)"), ("Shift + ← / → · J / L", "1초"),
+             (", / .", "1프레임 (정지)"), ("T", "시간 입력칸 (왼쪽 아래) → 그 지점 + 주변 구간"),
              ("I / O", "현재 위치를 시작 · 끝으로"), ("Shift + I / O", "시작 · 끝으로 이동"), ("R", "구간 반복 켜기/끄기"),
              ("F", "타임라인을 구간에 맞춤"), ("Shift + F", "타임라인 전체 보기"), ("휠 / Shift+휠", "타임라인 확대 · 이동"),
              ("Ctrl + V", "유튜브 주소 붙여넣기"), ("Ctrl + L", "주소 칸으로"), ("Ctrl + E / G", "MP4 · GIF 내보내기"),
@@ -1916,16 +2016,17 @@ class VideoEditor(QMainWindow):
         TP = QHBoxLayout()
         TP.setContentsMargins(0, 4, 0, 0)
         TP.setSpacing(2)
-        self.lb_now = lab("0:00.00", "tc")
-        self.lb_now.setMinimumWidth(92)
+        self.lb_now = TimeEdit(self.go_time)
+        self.lb_now.setMinimumWidth(100)
         TP.addWidget(self.lb_now)
+        TP.addSpacing(4)
         self.lb_dur = lab("/ 0:00.00", "tcs")
         self.lb_dur.setMinimumWidth(78)
         TP.addWidget(self.lb_dur)
         TP.addStretch(1)
         self.b_toin = tbtn("to_in", lambda: self.seek_to(self.tl.a), "시작으로 (Shift+I)")
         TP.addWidget(self.b_toin)
-        for ico_, ms, tip in (("back", -1000, "1초 뒤로 (J · Shift+←)"), ("frame_prev", -1, "1프레임 뒤로 (←)")):
+        for ico_, ms, tip in (("back", -5000, "5초 뒤로 (← · 1초: J · Shift+←)"), ("frame_prev", -1, "1프레임 뒤로 ( , )")):
             b = tbtn(ico_, lambda _=False, m=ms: self.step(m), tip)
             b.setAutoRepeat(True)
             TP.addWidget(b)
@@ -1935,7 +2036,7 @@ class VideoEditor(QMainWindow):
         self.b_play.setFixedSize(34, 34)
         TP.addWidget(self.b_play)
         TP.addSpacing(4)
-        for ico_, ms, tip in (("frame_next", 1, "1프레임 앞으로 (→)"), ("fwd", 1000, "1초 앞으로 (L · Shift+→)")):
+        for ico_, ms, tip in (("frame_next", 1, "1프레임 앞으로 ( . )"), ("fwd", 5000, "5초 앞으로 (→ · 1초: L · Shift+→)")):
             b = tbtn(ico_, lambda _=False, m=ms: self.step(m), tip)
             b.setAutoRepeat(True)
             TP.addWidget(b)
@@ -2183,8 +2284,9 @@ class VideoEditor(QMainWindow):
     def compact_transport(self, w):
         if not getattr(self, "_tc_w", 0):          # 시간 표시 글꼴(QSS)이 적용된 뒤 실제 글자 폭만큼 자리 확보
             self.lb_now.ensurePolished()
-            self._tc_w = self.lb_now.fontMetrics().horizontalAdvance("00:00.00") + 10
-            self.lb_now.setMinimumWidth(max(92, self._tc_w))
+            self._tc_w = self.lb_now.fontMetrics().horizontalAdvance("00:00.00") + 22   # 테두리·여백 포함
+            self.lb_now.setMinimumWidth(max(100, self._tc_w))
+            self.lb_now.setMaximumWidth(max(100, self._tc_w) + 30)
         for b in (self.b_fitr, self.b_fita):
             b.setVisible(w >= 640)
         self.lb_dur.setVisible(w >= 470)
@@ -2826,14 +2928,23 @@ class VideoEditor(QMainWindow):
         self.set_status("재생 오류: " + msg, "err")
 
     def on_pos(self, pos):
+        if time.time() - getattr(self, "_seek_t", 0) < 0.5 and abs(pos - getattr(self, "_seek_to", pos)) > 1500:
+            return                              # 이동 직후 늦게 도착한 이전 위치 값 → 무시 (재생 헤드 깜빡임 방지)
         self.tl.pos = pos
         playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         if playing and not self.tl.drag:
             self.tl.follow()
         self.tl.update()
         self.lb_now.setText(fmt_t(self.offset + pos / 1000))
-        if playing and self.chk_loop.isChecked() and pos >= self.tl.b:
-            self.player.setPosition(self.tl.a)
+        last, self._last_pos = getattr(self, "_last_pos", 0), pos
+        # 구간 끝을 '지나갈 때만' 되감기 → 화살표로 구간 밖을 둘러볼 때는 그 자리에서 계속 재생
+        natural = 0 <= pos - last < 1500 and time.time() - getattr(self, "_seek_t", 0) > 0.3   # 재생으로 흘러온 값만
+        if playing and self.chk_loop.isChecked() and natural and last < self.tl.b <= pos:
+            # 되감은 직후 0.4초 안에 오는 옛 위치 값(되감기 전 위치)은 무시 → 이중 되감기·끊김 방지
+            if time.time() - getattr(self, "_loop_t", 0) > 0.4:
+                self._loop_t = self._seek_t = time.time()
+                self._last_pos = self._seek_to = self.tl.a
+                self.player.setPosition(self.tl.a)
 
     def on_dur(self, d):
         if d > 0 and abs(d - self.tl.dur) > 500 and not self.info.get("dur"):
@@ -2841,6 +2952,8 @@ class VideoEditor(QMainWindow):
 
     def on_state(self, s):
         playing = s == QMediaPlayer.PlaybackState.PlayingState
+        if playing:
+            self.clips.pause_video()          # 영상 두 개를 동시에 디코딩하면 미리보기 반복이 끊김 → 한 번에 하나만
         self.b_play.setIcon(icon("pause" if playing else "play", "white", 20))
 
     def on_media(self, s):
@@ -2851,6 +2964,7 @@ class VideoEditor(QMainWindow):
             if not self.retry_stream():
                 self.fallback_preview(self.src)
         if s == QMediaPlayer.MediaStatus.EndOfMedia and self.chk_loop.isChecked():
+            self._last_pos = self.tl.a
             self.player.setPosition(self.tl.a)
             self.player.play()
 
@@ -2863,6 +2977,7 @@ class VideoEditor(QMainWindow):
         pos = self.player.position()
         if self.chk_loop.isChecked() and (pos < self.tl.a or pos >= self.tl.b - 30):
             self.player.setPosition(self.tl.a)
+            self._last_pos = self.tl.a
         self.player.play()
 
     def step(self, ms):
@@ -2873,10 +2988,36 @@ class VideoEditor(QMainWindow):
             self.player.pause()
         self.seek_to(int(self.player.position() + ms))
 
+    def go_time(self, t):
+        """왼쪽 아래 시간칸: 그 지점으로 이동 + 주변을 구간으로 (지금 구간 길이 유지, 없으면 8초, 앞 2초 여유)"""
+        self.view.setFocus()
+        if t is None:
+            return self.set_status("시간 형식: 1:23 · 83 · 1분23초 · 1 23", "warn")
+        if not self.player or not self.src:
+            return
+        dur = self.tl.dur
+        ms = int((t - self.offset) * 1000)
+        note = ""
+        if ms < 0 or ms > dur:
+            note = "  ·  불러온 범위 밖이라 가장 가까운 곳으로" if self.offset else "  ·  영상 길이 밖이라 가장 가까운 곳으로"
+            ms = min(max(ms, 0), dur)
+        L = self.tl.b - self.tl.a
+        if not (1000 <= L <= 60000) or (self.tl.a <= 0 and self.tl.b >= dur):
+            L = 8000
+        L = min(L, dur)
+        a = min(max(ms - 2000, 0), max(0, dur - L))
+        self.set_range(a, min(dur, a + L))
+        self.seek_to(ms)
+        self.tl.fit_range()
+        o = self.offset
+        self.set_status(f"{fmt_t(o + ms / 1000)}로 이동  ·  구간 {fmt_t(o + self.tl.a / 1000)} ~ {fmt_t(o + self.tl.b / 1000)}"
+                        f"  (I / O로 조정){note}", "warn" if note else "ok")
+
     def seek_to(self, ms):
         if self.player and self.src:
             ms = int(min(max(ms, 0), self.tl.dur))
             self.player.setPosition(ms)
+            self._last_pos, self._seek_to, self._seek_t = ms, ms, time.time()
             self.tl.pos = ms
             self.tl.update()
             self.lb_now.setText(fmt_t(self.offset + ms / 1000))
@@ -3176,10 +3317,16 @@ class VideoEditor(QMainWindow):
                 self.player.pause()
             else:
                 self.toggle_play()
-        elif k == Qt.Key.Key_Left:
-            self.step(-1000 if shift else -1)
+        elif k == Qt.Key.Key_Left:            # 유튜브처럼 5초 (Shift = 1초), 재생 중이면 계속 재생
+            self.step(-1000 if shift else -5000)
         elif k == Qt.Key.Key_Right:
-            self.step(1000 if shift else 1)
+            self.step(1000 if shift else 5000)
+        elif k in (Qt.Key.Key_Comma, Qt.Key.Key_Less):      # 유튜브처럼 , . = 1프레임
+            self.step(-1)
+        elif k in (Qt.Key.Key_Period, Qt.Key.Key_Greater):
+            self.step(1)
+        elif k == Qt.Key.Key_T:
+            self.lb_now.setFocus()
         elif k == Qt.Key.Key_J:
             self.step(-1000)
         elif k == Qt.Key.Key_L:
