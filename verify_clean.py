@@ -13,7 +13,7 @@ B = HERE / "_build"
 PY = B / "venv" / "Scripts" / "python.exe"
 APP = HERE / "_build" / "onedir" / "VideoCutter"   # 1파일 exe와 같은 내용을 폴더로 푼 것 (정적 검사용)
 ONEFILE = HERE / "dist" / "VideoCutter.exe"          # 실제 배포본
-URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+URL = "https://www.youtube.com/watch?v=qli7Kb6mIno"   # 점검용: 몬헌 와일즈 리오레우스 moveset
 WIN = Path(os.environ.get("SystemRoot", r"C:\Windows"))
 SYS32 = WIN / "System32"
 REPORT = []
@@ -112,6 +112,10 @@ def clean_env(tmp):
     env["LOCALAPPDATA"] = str(tmp / "localappdata")   # 자동 업데이트 yt-dlp.exe 가 없는 첫 실행 상태
     (tmp / "temp").mkdir(parents=True, exist_ok=True)
     (tmp / "localappdata").mkdir(parents=True, exist_ok=True)
+    # 캐시를 임시 폴더로 지정 (진짜 문서\VideoCutter Cache에 쓰지 않게) + 첫 실행 안내창 건너뛰기
+    st = tmp / "localappdata" / "VideoCutter" / "settings.json"      # exe 설정 위치 = LOCALAPPDATA
+    st.parent.mkdir(parents=True, exist_ok=True)
+    st.write_text(json.dumps({"cache_dir": str(tmp / "cache")}), encoding="utf-8")
     return env
 
 
@@ -142,10 +146,7 @@ def runtime_test():
         log(f"  ✓ 구간 받기+자르기: {clips[0].name} {clips[0].stat().st_size // 1024}KB")
     else:
         bad(f"구간 받기+자르기 실패 code {r.returncode}")
-    # 첫 실행 안내창을 건너뛰도록 캐시 폴더를 미리 지정하고 GUI 실행
-    st = tmp / "localappdata" / "VideoCutter" / "settings.json"      # exe 설정 위치 = LOCALAPPDATA
-    st.parent.mkdir(parents=True, exist_ok=True)
-    st.write_text(json.dumps({"cache_dir": str(tmp / "cache")}), encoding="utf-8")
+    # GUI 실행 (캐시 폴더는 clean_env에서 미리 지정)
     args = [str(exe)] + (["--file", str(clips[0]), "--start", "0", "--end", "2", "--gui"] if clips else [])
     p = subprocess.Popen(args, env=env)
     time.sleep(15)

@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -75,6 +76,49 @@ def _update_ytdlp_exe(dest):
     return 0
 
 
+def _ytdlp_server():
+    """앱이 켜질 때 미리 띄워 두는 yt-dlp 상주 프로세스: 한 줄(JSON 인자 목록)을 받으면 yt-dlp를 돌리고 '@@VC_DONE@@ 코드'로 끝을 알림.
+    매번 yt-dlp를 새로 띄우는 시간(파이썬 시작·불러오기)을 없앰"""
+    import yt_dlp
+    try:
+        from yt_dlp.globals import IN_CLI
+        IN_CLI.value = True
+    except Exception:
+        pass
+    node = RES / "bin" / "node.exe"
+    pre = ["--js-runtimes", f"node:{node}"] if FROZEN and node.exists() else []
+    inp = sys.stdin if sys.stdin else open(0, "r", encoding="utf-8", errors="replace")
+    sys.stdout.write("@@VC_READY@@\n")
+    sys.stdout.flush()
+    for line in inp:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            args = json.loads(line)
+        except ValueError:
+            continue
+        if pre and not any(str(a).startswith("--js-runtimes") for a in args):
+            args = pre + args
+        try:
+            rc = yt_dlp._real_main(args)
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else 1
+        except BaseException as e:            # noqa: BLE001 - 어떤 오류든 다음 요청은 받아야 함
+            print("ERROR:", e)
+            rc = 1
+        sys.stderr.flush()
+        sys.stdout.write(f"\n@@VC_DONE@@ {rc or 0}\n")
+        sys.stdout.flush()
+    return 0
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "--ytdlp-server":
+    for _n in ("stdout", "stderr"):
+        if getattr(sys, _n) is None:
+            setattr(sys, _n, open(os.devnull, "w", encoding="utf-8"))
+    sys.exit(_ytdlp_server())
+
 if FROZEN and len(sys.argv) > 1 and sys.argv[1] in ("--yt-dlp", "--update-ytdlp"):
     # exe의 하위 프로세스 모드 (PyQt 불러오기 전에 바로 처리)
     for _n in ("stdout", "stderr"):
@@ -106,7 +150,12 @@ DEFAULT_OUT = documents_dir() / "VideoCutter Clips" if FROZEN else HERE / "clips
 VIDEO_EXT = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v")
 WIN_BEFORE, WIN_AFTER = 10.0, 50.0       # 주소에 t= 가 있을 때 받는 범위
 WIN_DEFAULT_LEN = 60.0                    # 받기 시작만 적었을 때 길이
-LONG_VIDEO = 300.0                        # 이보다 긴 영상을 '전체'로 열면 경고
+LONG_VIDEO = 300.0                        # 스트리밍이 막혀 미리보기본을 받아야 할 때, 이보다 길면 구간만 받을지 물음
+# 미리보기: 소리 있는 360p 합본(18)이 가장 빨리 열리고 이동도 빠름 (720p 영상 전용 스트림은 이동 약 2초).
+# 저장은 따로 저장 화질로 받으므로 미리보기 화질은 360p면 충분 (사용자 기준 360p가 하한)
+PREVIEW_FMT = ("18/b[height>=360][height<=480][acodec!=none][vcodec!=none][protocol^=http]"
+               "/bv*[height<=720][vcodec^=avc1][protocol^=http]/b[protocol^=http]/b")
+STREAM_RETRY = (0.8, 1.0, 1.2, 1.5, 1.5)   # 스트림 주소는 받은 직후 1~2초 막혀 있음 → 실패하면 이 간격(초)으로 다시 시도
 
 
 # ============================================================ 공통 도구
@@ -114,7 +163,7 @@ def load_settings():
     d = {}
     if SETTINGS.exists():
         try:
-            d = json.loads(SETTINGS.read_text(encoding="utf-8"))
+            d = json.loads(SETTINGS.read_text(encoding="utf-8-sig"))
         except Exception:
             d = {}
     d.setdefault("crop", [0, 0, 1, 1])
@@ -214,6 +263,11 @@ def fmt_t(t):
     if m >= 60:
         return f"{m // 60}:{m % 60:02d}:{s:05.2f}"
     return f"{m}:{s:05.2f}"
+
+
+def same_video(a, b):
+    """같은 영상인지 (t= 등 다른 인자는 무시)"""
+    return bool(a and b) and (video_id(a) or a) == (video_id(b) or b)
 
 
 def video_id(url):
@@ -341,6 +395,17 @@ def ytdlp_args(url, s, e, height, out_tmpl, ffdir, jsargs):
     return a
 
 
+# 미리보기용 유튜브 접속 방식을 바꾸고 싶을 때만 지정 (예: "youtube:player_client=...").
+# 12-10 회사 PC 실측: android_vr은 정보 확인은 빠르지만 그 주소를 재생기가 열 수 없음(범위 없는 요청에 403) → 기본 방식 사용
+FAST_CLIENT = None
+
+
+def info_args(url, fast=True):
+    js, jsargs = js_runtime()
+    extra = ["--extractor-args", FAST_CLIENT] if fast and FAST_CLIENT else []
+    return ["--no-playlist", "--no-warnings", "-j", "-f", PREVIEW_FMT, *extra, *jsargs, url]
+
+
 def cache_key(url, s, e, height):
     vid = video_id(url) or safe(url, 40)
     rng = "full" if s is None else f"{int(s * 100)}-{int(e * 100)}"
@@ -450,7 +515,7 @@ def run_cli(a):
 # ============================================================ GUI
 from PyQt6.QtCore import (QFileSystemWatcher, QMimeData, QPoint, QPointF, QProcess, QRect, QRectF, QSize, Qt,  # noqa: E402
                           QTimer, QUrl, pyqtSignal, QObject, QEvent)
-from PyQt6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QMovie,  # noqa: E402
+from PyQt6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QLinearGradient, QMovie,  # noqa: E402
                          QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut)
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,  # noqa: E402
                              QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
@@ -579,6 +644,20 @@ class FrameStyler(QObject):
                 and not obj.property("_vc_framed"):
             obj.setProperty("_vc_framed", True)
             win_frame(obj)
+        return False
+
+
+class ResizeWatch(QObject):
+    """위젯 크기가 바뀔 때 fn(너비) 호출"""
+
+    def __init__(self, w, fn):
+        super().__init__(w)
+        self.fn = fn
+        w.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.Resize:
+            self.fn(obj.width())
         return False
 
 
@@ -778,6 +857,190 @@ def sep():
     return f
 
 
+class LoadBar(QWidget):
+    """진행률만큼 차오르는 바. 채워진 부분 안에서 빛이 흘러 '움직이는 느낌'을 줌.
+    실제 %가 있으면 그 값, 없으면 예상 시간으로 천천히 차오름(끝까지 차지는 않음)"""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(220, 8)
+        self.val = 0.0          # 화면에 보이는 값 (부드럽게 따라감)
+        self.target = 0.0
+        self.phase = 0.0
+        self.t = QTimer(self)
+        self.t.timeout.connect(self.tick)
+
+    def start(self):
+        self.val = self.target = 0.0
+        self.show()
+        self.t.start(30)
+
+    def set_target(self, v):
+        self.target = max(self.target, min(1.0, v))   # 뒤로 가지 않음
+
+    def finish(self):
+        self.set_target(1.0)
+        QTimer.singleShot(650, self.stop)
+
+    def stop(self):
+        self.t.stop()
+        self.hide()
+
+    def tick(self):
+        self.val += (self.target - self.val) * 0.18
+        self.phase = (self.phase + 0.022) % 1.0
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#0f1013"))
+        p.drawRoundedRect(r, 4, 4)
+        w = max(8.0, r.width() * self.val)
+        fill = QRectF(0, 0, w, r.height())
+        p.setBrush(QColor(ACCENT))
+        p.drawRoundedRect(fill, 4, 4)
+        # 채워진 부분 안에서 흐르는 빛
+        x = -60 + (w + 120) * self.phase
+        g = QLinearGradient(x - 50, 0, x + 50, 0)
+        g.setColorAt(0, QColor(255, 255, 255, 0))
+        g.setColorAt(0.5, QColor(255, 255, 255, 120))
+        g.setColorAt(1, QColor(255, 255, 255, 0))
+        p.setClipRect(fill)
+        p.setBrush(QBrush(g))
+        p.drawRoundedRect(fill, 4, 4)
+
+
+# ---------------- yt-dlp 정보 확인 (상주 프로세스 / 새 프로세스)
+class InfoJob(QObject):
+    """yt-dlp -j 한 건. QProcess처럼 finished(code, status)·kill()을 제공 (취소·대기 코드를 같이 쓰려고)"""
+    finished = pyqtSignal(int, int)
+
+    def __init__(self, parent, via):
+        super().__init__(parent)
+        self.via, self.lines, self.over, self.server, self.proc = via, [], False, None, None
+
+    def finish(self, code):
+        if not self.over:
+            self.over = True
+            self.finished.emit(int(code), 0)
+
+    def kill(self):
+        self.over = True
+        if self.proc:
+            self.proc.kill()
+        if self.server and self.server.job is self:
+            self.server.restart()
+
+
+def proc_info_job(args, parent):
+    job = InfoJob(parent, "proc")
+    p = QProcess(job)
+    p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+    buf = []
+    p.readyReadStandardOutput.connect(lambda: buf.append(bytes(p.readAllStandardOutput()).decode("utf-8", "replace")))
+
+    def fin(code, _s):
+        job.lines += [ln.strip() for ln in "".join(buf).splitlines() if ln.strip()]
+        job.finish(code)
+    p.finished.connect(fin)
+    job.proc = p
+    p.start(*ytdlp_cmd(args))
+    return job
+
+
+class YtdlpServer(QObject):
+    """앱과 함께 미리 띄워 두는 yt-dlp (--ytdlp-server). 주소만 넘기면 바로 정보 확인 시작"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.p, self.ready, self.job, self.buf, self.fails = None, False, None, "", 0
+
+    def start(self):
+        if self.p or self.fails >= 3:
+            return
+        p = QProcess(self)
+        p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        p.readyReadStandardOutput.connect(self._out)
+        p.finished.connect(self._ended)
+        self.p, self.ready, self.buf = p, False, ""
+        p.start(sys.executable, ["--ytdlp-server"] if FROZEN else [str(Path(__file__).resolve()), "--ytdlp-server"])
+
+    def _out(self):
+        if not self.p:
+            return
+        self.buf += bytes(self.p.readAllStandardOutput()).decode("utf-8", "replace")
+        *lines, self.buf = self.buf.split("\n")
+        for ln in lines:
+            s = ln.strip()
+            if s == "@@VC_READY@@":
+                self.ready = True
+            elif s.startswith("@@VC_DONE@@"):
+                job, self.job = self.job, None
+                parts = s.split()
+                if job:
+                    job.finish(int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else 1)
+            elif s and self.job:
+                self.job.lines.append(s)
+
+    def _ended(self, *_):
+        job, self.job, self.p, self.ready = self.job, None, None, False
+        self.fails += 1
+        if job:
+            job.finish(1)
+        QTimer.singleShot(1000, self.start)
+
+    def restart(self):
+        p, self.p, self.ready, self.job = self.p, None, False, None
+        if p:
+            p.finished.disconnect()
+            p.kill()
+        QTimer.singleShot(300, self.start)
+
+    def stop(self):
+        p, self.p, self.ready = self.p, None, False
+        if p:
+            p.finished.disconnect()
+            p.kill()
+            p.waitForFinished(1000)
+
+    def request(self, args, parent):
+        if not (self.p and self.ready and self.job is None):
+            return None
+        job = InfoJob(parent, "server")
+        job.server, self.job = self, job
+        self.p.write((json.dumps(args) + "\n").encode("utf-8"))
+        return job
+
+
+def probe_stream(url, headers, flag, limit=6.0):
+    """스트림 주소가 열렸는지(403이 풀렸는지) 0.3초 간격으로 1바이트 요청해 확인 → flag['ok']=True"""
+    import urllib.error
+    import urllib.request
+    t0 = time.time()
+    flag["blocked"] = True                # 끝까지 403이면 True로 남음 → 재생기 재시도 없이 바로 대체 경로
+    h = {k: v for k, v in (headers or {}).items() if k.lower() in ("user-agent", "accept", "accept-language", "origin", "referer")}
+    while time.time() - t0 < limit and not flag.get("stop"):
+        try:
+            req = urllib.request.Request(url, headers={**h, "Range": "bytes=0-"})   # 재생기처럼 끝이 열린 범위로 확인
+            with urllib.request.urlopen(req, timeout=3) as r:
+                r.read(1)
+                flag["blocked"] = False
+                break
+        except urllib.error.HTTPError as e:
+            if e.code != 403:
+                flag["blocked"] = False
+                break
+        except Exception:             # noqa: BLE001 - 네트워크 문제면 플레이어에게 맡김
+            flag["blocked"] = False
+            break
+        time.sleep(0.3)
+    flag["t"] = time.time() - t0
+    flag["ok"] = True
+
+
 # ---------------- 뷰어
 class CropOverlay(QWidget):
     changed = pyqtSignal()
@@ -937,7 +1200,7 @@ class VideoView(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(560, 315)
+        self.setMinimumSize(340, 200)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.img = None
@@ -1190,7 +1453,7 @@ class ClipPanel(QFrame):
         self.meta = {}
         self.queue = []
         self.cur = None
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(260)
         V = QVBoxLayout(self)
         V.setContentsMargins(14, 12, 14, 12)
         V.setSpacing(10)
@@ -1535,6 +1798,15 @@ class VideoEditor(QMainWindow):
         self.fell_back = False
         self.seek_on_load = None
         self.proc = None
+        self.pf, self.pf_url, self.pf_t0, self.pf_wait = None, "", 0.0, False   # 주소 붙여넣을 때 미리 정보 확인
+        self.pf_timer = QTimer(self)
+        self.pf_timer.setSingleShot(True)
+        self.pf_timer.timeout.connect(self.start_prefetch)
+        self.ysrv = YtdlpServer(self)                 # yt-dlp를 미리 띄워 둠 (정보 확인 시간 단축)
+        self.probe = None
+        self.thumb = None                             # (영상 id, QImage) 스트림이 열리기 전에 먼저 보여 줄 썸네일
+        # 유튜브 주소를 복사하는 순간(붙여넣기 전) 정보 확인 시작 → [열기]까지 걸리는 시간 단축. 유튜브 주소일 때만 반응
+        QApplication.clipboard().dataChanged.connect(self.clipboard_changed)
         self.busy_t0, self.busy_label, self.busy_pct = 0, "", None
         self.upd = None
         self.cleaned = clean_cache()
@@ -1580,7 +1852,8 @@ class VideoEditor(QMainWindow):
         self.sp_len.setSpecialValueText("전체")
         self.sp_len.setFixedWidth(78)
         self.sp_len.setValue(int(self.st.get("load_len", 0)))
-        self.sp_len.setToolTip("시작부터 불러올 분량. 전체 = 영상 전체 (긴 영상은 구간만 불러오면 빠름)")
+        self.sp_len.setToolTip("열 때 [시작]부터 이 길이만큼을 IN/OUT 구간으로 잡습니다. 전체 = 처음 8초.\n"
+                               "스트리밍이 막혀 미리보기본을 받아야 할 때는 이 구간만 받습니다.")
         self.sp_len.valueChanged.connect(lambda v: (self.st.update(load_len=v), save_settings(self.st)))
         T.addWidget(self.sp_len)
         self.ed_url.textChanged.connect(self.url_changed)
@@ -1650,7 +1923,8 @@ class VideoEditor(QMainWindow):
         self.lb_dur.setMinimumWidth(78)
         TP.addWidget(self.lb_dur)
         TP.addStretch(1)
-        TP.addWidget(tbtn("to_in", lambda: self.seek_to(self.tl.a), "시작으로 (Shift+I)"))
+        self.b_toin = tbtn("to_in", lambda: self.seek_to(self.tl.a), "시작으로 (Shift+I)")
+        TP.addWidget(self.b_toin)
         for ico_, ms, tip in (("back", -1000, "1초 뒤로 (J · Shift+←)"), ("frame_prev", -1, "1프레임 뒤로 (←)")):
             b = tbtn(ico_, lambda _=False, m=ms: self.step(m), tip)
             b.setAutoRepeat(True)
@@ -1665,7 +1939,8 @@ class VideoEditor(QMainWindow):
             b = tbtn(ico_, lambda _=False, m=ms: self.step(m), tip)
             b.setAutoRepeat(True)
             TP.addWidget(b)
-        TP.addWidget(tbtn("to_out", lambda: self.seek_to(self.tl.b), "끝으로 (Shift+O)"))
+        self.b_toout = tbtn("to_out", lambda: self.seek_to(self.tl.b), "끝으로 (Shift+O)")
+        TP.addWidget(self.b_toout)
         TP.addStretch(1)
         self.chk_loop = tbtn("loop", None, "구간 반복 (R)", checkable=True)
         self.chk_loop.setChecked(bool(self.st["loop"]))
@@ -1674,9 +1949,12 @@ class VideoEditor(QMainWindow):
         self.chk_snd.setChecked(bool(self.st["preview_sound"]))
         TP.addWidget(self.chk_snd)
         TP.addSpacing(6)
-        TP.addWidget(btn("구간 맞춤", lambda: self.tl.fit_range(), "타임라인을 구간에 맞춤 (F)"))
-        TP.addWidget(btn("전체", lambda: self.tl.fit_all(), "타임라인 전체 보기 (Shift+F)"))
+        self.b_fitr = btn("구간 맞춤", lambda: self.tl.fit_range(), "타임라인을 구간에 맞춤 (F)")
+        self.b_fita = btn("전체", lambda: self.tl.fit_all(), "타임라인 전체 보기 (Shift+F)")
+        TP.addWidget(self.b_fitr)
+        TP.addWidget(self.b_fita)
         VP.addLayout(TP)
+        self._rw = ResizeWatch(center, self.compact_transport)   # 좁으면 덜 중요한 버튼을 숨겨 겹침 방지
         self.split.addWidget(center)
 
         # ---- 인스펙터
@@ -1698,6 +1976,11 @@ class VideoEditor(QMainWindow):
         sc.setStyleSheet("QScrollArea, #insBody { background: transparent; }")
         sc.setWidget(body)
         O.addWidget(sc, 1)
+        # 세로 스크롤바가 생기면 그만큼 오른쪽 여백을 줄여 내용 오른쪽 끝을 아래 내보내기 버튼과 맞춤
+        sb_ = sc.verticalScrollBar()
+        O.setContentsMargins(0, 0, 4, 0)               # 스크롤바가 카드 테두리를 가리지 않게 카드 안쪽 4px 여백
+        I.setContentsMargins(16, 14, 12, 8)            # 12 + 4 = 16 (아래 내보내기 버튼과 같은 끝선)
+        sb_.rangeChanged.connect(lambda _a, mx: I.setContentsMargins(16, 14, 4 if mx > 0 else 12, 8))
 
         I.addWidget(lab("구간", "sec"))
         g = QGridLayout()
@@ -1811,11 +2094,13 @@ class VideoEditor(QMainWindow):
         self.b_mp4 = btn("MP4 내보내기", lambda: self.export("mp4"), "Ctrl+E", primary=True, big=True)
         self.b_gif = btn("GIF 내보내기", lambda: self.export("gif"), "Ctrl+G", big=True)
         F = QVBoxLayout()
-        F.setContentsMargins(16, 8, 16, 14)
+        F.setContentsMargins(16, 8, 12, 14)
         F.setSpacing(8)
         F.addWidget(self.b_mp4)
         F.addWidget(self.b_gif)
         O.addLayout(F)
+        # 인스펙터 내용이 잘리지 않을 만큼은 항상 확보 (글꼴이 넓은 환경 대비 여유 포함)
+        ins.setMinimumWidth(max(300, body.minimumSizeHint().width() + 18))
         self.split.addWidget(ins)
 
         self.clips = ClipPanel(self)
@@ -1831,8 +2116,7 @@ class VideoEditor(QMainWindow):
         self.status = QLabel("준비됨")
         self.status.setContentsMargins(8, 0, 0, 0)
         sb.addWidget(self.status, 1)
-        self.prog = QProgressBar()
-        self.prog.setTextVisible(False)
+        self.prog = LoadBar()
         self.prog.hide()
         sb.addPermanentWidget(self.prog)
         self.b_cancel = btn("취소", self.cancel)
@@ -1871,19 +2155,20 @@ class VideoEditor(QMainWindow):
             self.set_status("ffmpeg 없음: py -3 -m pip install imageio-ffmpeg", "err")
         self.update_outname()
         self.set_enabled_edit(False)
-        self.resize(1560, 940)
-        self.setMinimumSize(1180, 760)
+        self.fit_to_screen()
         self.split.setSizes([1200, 330, 0])
         for sig in (self.chk_mute.toggled, self.chk_copy.toggled, self.chk_loop.toggled, self.sp_fps.valueChanged,
                     self.cb_gw.currentTextChanged, self.cb_h.currentTextChanged):
             sig.connect(self.save_opts)
-        if self.st["show_clips"]:
+        if self.st["show_clips"] and self.width() >= 1400:   # 좁은 화면에선 처음엔 접어 둠 (설정은 그대로)
             QTimer.singleShot(0, lambda: self.clips.show_panel(True))
         self.update_cache_label()
         self.update_ytdlp_label()
         if FROZEN and not self.st.get("cache_dir"):
             QTimer.singleShot(400, self.first_run_cache)
         QTimer.singleShot(2500, self.auto_update_ytdlp)
+        if FROZEN or importlib.util.find_spec("yt_dlp") is not None:
+            QTimer.singleShot(800, self.ysrv.start)      # 창이 뜬 뒤 yt-dlp를 미리 띄워 둠
         if preset:
             QTimer.singleShot(200, lambda: self.apply_preset(preset))
 
@@ -1894,6 +2179,31 @@ class VideoEditor(QMainWindow):
                        loop=self.chk_loop.isChecked(), gif_fps=self.sp_fps.value(),
                        gif_w=int(gw) if gw.isdigit() else 0, height=self.cb_h.currentText())
         save_settings(self.st)
+
+    def compact_transport(self, w):
+        if not getattr(self, "_tc_w", 0):          # 시간 표시 글꼴(QSS)이 적용된 뒤 실제 글자 폭만큼 자리 확보
+            self.lb_now.ensurePolished()
+            self._tc_w = self.lb_now.fontMetrics().horizontalAdvance("00:00.00") + 10
+            self.lb_now.setMinimumWidth(max(92, self._tc_w))
+        for b in (self.b_fitr, self.b_fita):
+            b.setVisible(w >= 640)
+        self.lb_dur.setVisible(w >= 470)
+        for b in (self.b_toin, self.b_toout):      # 단축키(Shift+I/O)는 그대로 동작
+            b.setVisible(w >= 450)
+
+    def fit_to_screen(self):
+        """처음 열 때 화면(작업 표시줄 제외)에 다 들어오게 크기·위치 조정 → 카드가 잘리지 않게"""
+        scr = QApplication.primaryScreen()
+        av = scr.availableGeometry() if scr else QRect(0, 0, 1560, 940)
+        fw = self.frameGeometry().height() - self.geometry().height()   # 제목 표시줄 높이 (보통 30 안팎)
+        tb = max(fw, 32)
+        w = min(1600, av.width() - 16)
+        h = min(1000, av.height() - tb - 16)     # 인스펙터 카드가 스크롤 없이 다 보이는 높이
+        self.setMinimumSize(min(1100, av.width() - 16), min(700, av.height() - tb - 16))
+        self.resize(w, h)
+        self.move(av.x() + (av.width() - w) // 2, av.y() + max(0, (av.height() - h - tb) // 2))
+        if av.width() < 1280 or av.height() < 760:
+            QTimer.singleShot(0, self.showMaximized)
 
     # ---------------- 상태 표시
     def set_status(self, s, kind="info"):
@@ -1907,29 +2217,42 @@ class VideoEditor(QMainWindow):
         for b in (self.b_mp4, self.b_gif):
             b.setEnabled(on and self.proc is None)
 
-    def busy(self, label):
+    def busy(self, label, lo=0.0, hi=1.0, est=8.0, keep=False):
+        """lo~hi: 이 작업이 전체 진행 바에서 차지하는 구간, est: 실제 %가 없을 때 예상 시간(초)"""
         self.busy_label, self.busy_t0, self.busy_pct = label, time.time(), None
-        self.busy_timer.start(400)
+        self.busy_rng = (lo, hi, est)
+        self.busy_timer.start(150)
         self.b_get.setEnabled(False)
         self.set_enabled_edit(False)
-        self.prog.setRange(0, 0)
-        self.prog.show()
+        if not (keep and self.prog.isVisible()):
+            self.prog.start()
+        self.b_cancel.setEnabled(True)
         self.b_cancel.show()
         self.busy_tick()
 
-    def idle(self):
+    def idle(self, keep_bar=False):
         self.busy_timer.stop()
         self.b_get.setEnabled(True)
-        self.prog.hide()
-        self.b_cancel.hide()
+        if not keep_bar:
+            self.prog.finish() if self.prog.isVisible() else None
+        # [취소]를 바와 같이 숨김 → 먼저 사라지면 꽉 찬 바가 옆으로 밀려 보임
+        self.b_cancel.setEnabled(False)
+        QTimer.singleShot(700, self.hide_cancel)
         self.set_enabled_edit(bool(self.src))
         if hasattr(self, "lb_cache"):
             self.update_cache_label()
 
+    def hide_cancel(self):
+        if self.proc is None and not self.busy_timer.isActive() and not self.prog.isVisible():
+            self.b_cancel.hide()
+        elif self.proc is None and not self.busy_timer.isActive():
+            QTimer.singleShot(200, self.hide_cancel)
+
     def busy_tick(self):
-        if self.busy_pct is not None:
-            self.prog.setRange(0, 100)
-            self.prog.setValue(int(self.busy_pct))
+        lo, hi, est = getattr(self, "busy_rng", (0.0, 1.0, 8.0))
+        el = time.time() - self.busy_t0
+        k = self.busy_pct / 100 if self.busy_pct is not None else 0.9 * (1 - math.exp(-el / max(est, 0.5)))
+        self.prog.set_target(lo + (hi - lo) * k)
         self.status.setText(f"{self.busy_label}  ·  {time.time() - self.busy_t0:.0f}초")
         self.status.setStyleSheet(f"color:{TEXT};")
 
@@ -1937,6 +2260,8 @@ class VideoEditor(QMainWindow):
         if self.proc:
             p = self.proc
             self.proc = None
+            if p is self.pf:
+                self.pf, self.pf_wait = None, False
             p.finished.disconnect()
             p.kill()
             self.idle()
@@ -1981,15 +2306,21 @@ class VideoEditor(QMainWindow):
             return self.set_status("시작 시간 형식: 83 또는 1:23", "warn")
         self.load_req = (url, start, self.sp_len.value())
         lj = getattr(self, "last_j", None)
-        if lj and lj[0] == url and lj[1] == self.chk_snd.isChecked() and time.time() - lj[2] < 1800:
-            return self.stream_ready(0, url, lj[3])        # 방금 정보를 받은 같은 영상이면 다시 묻지 않음
-        js, jsargs = js_runtime()
-        fmt = ("18/b[height<=480][acodec!=none][vcodec!=none][protocol^=http]" if self.chk_snd.isChecked() else
-               "bv*[height<=720][vcodec^=avc1][protocol^=http]/b[height<=720][protocol^=http]/18/b")
-        self.run_ytdlp(["--no-playlist", "--no-warnings", "-j", "-f", fmt, *jsargs, url],
-                       "스트리밍 준비 중", lambda code: self.stream_ready(code, url))
+        if lj and same_video(lj[0], url) and time.time() - lj[1] < 1800:
+            return self.stream_ready(0, url, lj[2])        # 붙여넣을 때 미리 받아 둔 정보(또는 방금 연 영상)
+        self.pf_timer.stop()
+        if not (self.pf and same_video(self.pf_url, url)):  # 미리 확인 중이 아니면 지금 시작 (상주 yt-dlp 우선)
+            self.start_prefetch(url)
+        if self.pf and same_video(self.pf_url, url):       # 끝나길 기다렸다가 바로 열기
+            self.pf_url = url
+            self.pf_wait = True
+            self.proc = self.pf
+            self.busy("영상 정보 확인 중", 0.0, 0.35, max(1.0, 3.0 - (time.time() - self.pf_t0)))
+            return
+        self.run_ytdlp(info_args(url, fast=False), "영상 정보 확인 중", lambda code: self.stream_ready(code, url), 0.0, 0.35, 4.0,
+                       keep_bar=True)
 
-    def run_ytdlp(self, args, label, on_done):
+    def run_ytdlp(self, args, label, on_done, lo=0.0, hi=1.0, est=8.0, keep_bar=False):
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self.dl_output)
@@ -1997,10 +2328,10 @@ class VideoEditor(QMainWindow):
 
         def fin(code, _s):
             self.proc = None
-            self.idle()
+            self.idle(keep_bar=keep_bar and code == 0)
             on_done(code)
         self.proc.finished.connect(fin)
-        self.busy(label)
+        self.busy(label, lo, hi, est, keep=lo > 0)
         self.proc.start(*ytdlp_cmd(args))
 
     def dl_output(self):
@@ -2031,10 +2362,115 @@ class VideoEditor(QMainWindow):
         self.set_status(f"{what} 실패: " + (self.dl_tail[-1] if self.dl_tail else f"코드 {code}") + hint, "err")
 
     def url_changed(self, text):
-        """주소를 붙여넣으면 t= 값을 시작 칸에 (없으면 0)"""
+        """주소를 붙여넣으면 t= 값을 시작 칸에 (없으면 0) + 영상 정보를 미리 확인해 [열기]를 누르면 바로 열리게"""
         t = url_time(text.strip()) if is_url(text.strip()) else None
         if is_url(text.strip()):
             self.ed_start.setText(fmt_t(t).removesuffix(".00") if t else "0")
+            self.pf_timer.start(350)
+
+    def start_prefetch(self, url=None, force_proc=False):
+        url = url or self.ed_url.text().strip()
+        if not (is_url(url) and video_id(url)) or not has_ytdlp() or (self.proc and self.proc is not self.pf):
+            return
+        lj = getattr(self, "last_j", None)
+        if (lj and same_video(lj[0], url) and time.time() - lj[1] < 1800) or \
+                (self.pf and same_video(self.pf_url, url) and not force_proc):
+            return
+        if self.pf:                                      # 다른 주소를 확인 중이었으면 그만
+            old, self.pf = self.pf, None
+            old.finished.disconnect()
+            old.kill()
+        args = info_args(url, fast=not force_proc)       # 1차: 빠른 방식(상주 yt-dlp 우선), 2차: 기본 방식(새 프로세스·업데이트본)
+        job = None if force_proc else self.ysrv.request(args, self)
+        if job is None:
+            job = proc_info_job(args, self)
+        job.fast = not force_proc and (bool(FAST_CLIENT) or job.via == "server")
+        job.finished.connect(lambda code, _s, jb=job: self.prefetch_done(jb, url, code))
+        wait = self.pf_wait if force_proc else False
+        self.pf, self.pf_url, self.pf_wait = job, url, wait
+        if not force_proc:
+            self.pf_t0 = time.time()
+        if wait:
+            self.proc = job
+
+    def prefetch_done(self, job, url, code):
+        if job is not self.pf:
+            return
+        self.pf = None
+        j = None
+        for ln in job.lines:
+            if ln.startswith("{"):
+                try:
+                    j = json.loads(ln)
+                except ValueError:
+                    pass
+        ok = bool(code == 0 and j)
+        if not ok and getattr(job, "fast", False):       # 빠른 방식 실패 → 기본 방식·업데이트된 yt-dlp(새 프로세스)로 한 번 더
+            if self.pf_wait:
+                self.proc = None
+            return self.start_prefetch(url, force_proc=True)
+        if ok:
+            self.last_j = (url, time.time(), j, time.time())
+            self.start_probe(j)
+            self.fetch_thumb(j)
+        waiting, self.pf_wait = self.pf_wait, False
+        if waiting:                                      # [열기]를 누르고 기다리던 중
+            self.proc = None
+            self.dl_tail = [ln for ln in job.lines if not ln.startswith("{")][-15:]
+            self.idle(keep_bar=ok)
+            self.stream_ready(code if j else (code or 1), url, j)
+
+    def clipboard_changed(self):
+        if not self.st.get("clip_watch", True):
+            return
+        txt = (QApplication.clipboard().text() or "").strip()
+        if len(txt) > 300 or not is_url(txt) or not video_id(txt):
+            return
+        if self.src and same_video(self.src, txt):
+            return
+        QTimer.singleShot(150, lambda u=txt: self.start_prefetch(u))
+
+    def fetch_thumb(self, j):
+        """정보에 있는 썸네일을 받아 두기 (스트림 연결을 기다리는 동안 먼저 표시)"""
+        import threading
+        vid, turl = j.get("id"), j.get("thumbnail")
+        if not turl or (self.thumb and self.thumb[0] == vid):
+            return
+        box = {}
+
+        def get():
+            import urllib.request
+            try:
+                with urllib.request.urlopen(urllib.request.Request(turl, headers={"User-Agent": "Mozilla/5.0"}), timeout=4) as r:
+                    box["data"] = r.read(2_000_000)
+            except Exception:             # noqa: BLE001 - 썸네일은 없어도 됨
+                pass
+        th = threading.Thread(target=get, daemon=True)
+        th.start()
+
+        def done():
+            if th.is_alive():
+                return QTimer.singleShot(100, done)
+            if box.get("data"):
+                img = QImage.fromData(box["data"])
+                if not img.isNull():
+                    self.thumb = (vid, img)
+                    if self.mode == "stream" and not self.got_frame and self.src and video_id(self.src) == vid:
+                        self.view.show_image(img)
+        QTimer.singleShot(100, done)
+
+    def start_probe(self, j):
+        """정보를 받자마자 스트림 주소가 열렸는지 확인 시작 ([열기]를 누를 즈음이면 이미 확인돼 있음)"""
+        import threading
+        furl = j.get("url") if j else None
+        if not furl or not furl.startswith("http"):
+            return
+        if self.probe and self.probe.get("url") == furl:
+            return
+        if self.probe:
+            self.probe["stop"] = True
+        self.probe = {"url": furl, "ok": False}
+        threading.Thread(target=probe_stream, args=(furl, j.get("http_headers"), self.probe), daemon=True).start()
 
     def stream_ready(self, code, url, j=None):
         for line in ([] if j else self.dl_lines):
@@ -2045,48 +2481,79 @@ class VideoEditor(QMainWindow):
                 pass
         if code != 0 or not j:
             return self.dl_fail(code, "스트리밍 준비")
-        self.last_j = (url, self.chk_snd.isChecked(), time.time(), j)
+        lj = getattr(self, "last_j", None)
+        t_got = lj[3] if lj and same_video(lj[0], url) and lj[2] is j else time.time()   # 주소를 받은 시각
+        self.last_j = (url, time.time(), j, t_got)
         _u, start, length = getattr(self, "load_req", (url, 0.0, 0))
         dur = float(j.get("duration") or 0)
         if dur and start >= dur:
             self.ed_start.setFocus()
             return self.set_status(f"시작 시간이 영상 길이({fmt_t(dur)})보다 깁니다", "warn")
-        if length > 0:
-            return self.load_section(url, j, start, min(start + length, dur) if dur else start + length)
-        if dur > LONG_VIDEO and not self.ask_full_load(dur, start):
-            return
-        if start > 0 and self.pending is None:
-            self.pending = (start, None)
+        self.load_j = j
+        if self.pending is None and (start > 0 or length > 0):
+            self.pending = (start, start + length if length > 0 else None)   # [시작]·[길이] → 처음 IN/OUT
         furl = j.get("url") or next((f.get("url") for f in (j.get("requested_formats") or []) if f.get("url")), None)
         if not furl:
             return self.fallback_preview(url)
         self.src_maxh = max([int(f.get("height") or 0) for f in (j.get("formats") or [])] + [int(j.get("height") or 0)])
-        self.q_reason = "미리보기 소리 켬 → 소리 있는 저화질 스트림" if self.chk_snd.isChecked() else "이 영상은 고화질 스트림을 바로 열 수 없음"
-        info = {"w": int(j.get("width") or 1280), "h": int(j.get("height") or 720), "dur": float(j.get("duration") or 0),
+        self.q_reason = "미리보기는 빨리 열리도록 저화질 스트림 (저장은 저장 화질로 따로 받음)"
+        info = {"w": int(j.get("width") or 1280), "h": int(j.get("height") or 720), "dur": dur,
                 "fps": float(j.get("fps") or 30), "audio": True}
         self.fell_back = False
-        self.start_media("stream", url, QUrl(furl), info, j.get("title") or video_id(url) or url)
+        self.stream_url, self.stream_tries, self.stream_t0, self.retry_wait = QUrl(furl), 0, time.time(), False
+        self.start_probe(j)                               # 주소가 열리는 순간(403이 풀린 순간) 바로 연결
+        pr = self.probe if self.probe and self.probe.get("url") == furl else None
+        self.start_media("stream", url, self.stream_url, info, j.get("title") or video_id(url) or url,
+                         gate=(lambda p=pr: p is None or p.get("ok")))
         QTimer.singleShot(15000, lambda u=url: self.stream_watchdog(u))
 
-    def ask_full_load(self, dur, start):
-        """5분 넘는 영상을 전체로 열려 할 때: 경고하고 시작·길이 입력으로 안내. 전체로 열면 True"""
-        box = QMessageBox(self)
-        box.setWindowTitle("긴 영상")
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setText(f"{fmt_t(dur).split('.')[0]} 길이의 영상입니다. 전체를 불러오면 오래 걸릴 수 있어요.")
-        box.setInformativeText("· 한두 장면만 필요하면  →  구간만: 위쪽 [시작]·[길이]를 정하고 다시 열기\n"
-                               "· 여러 장면을 자를 거면  →  전체: 한 번만 기다리면 계속 자를 수 있어요")
-        part = box.addButton("구간만 불러오기", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("전체 불러오기", QMessageBox.ButtonRole.DestructiveRole)
-        box.setDefaultButton(part)
-        box.exec()
-        if box.clickedButton() is not part:
+    def retry_stream(self):
+        """스트림 첫 연결 실패 → 잠깐 뒤 다시. 정해 둔 횟수를 넘으면 미리보기본 받기로"""
+        if self.mode != "stream" or self.fell_back or self.got_frame or not getattr(self, "stream_url", None):
+            return False
+        if getattr(self, "retry_wait", False):          # 한 번의 실패에 오류 신호가 두 번(errorOccurred·InvalidMedia) 옴
             return True
-        if self.sp_len.value() == 0:
-            self.sp_len.setValue(60)
-        self.flash_load_fields()
-        self.set_status("시작·길이를 확인하고 [열기]", "warn")
-        return False
+        if self.stream_tries >= len(STREAM_RETRY):
+            return False
+        pr = self.probe
+        if pr and pr.get("ok") and pr.get("blocked") and self.stream_url and pr.get("url") == self.stream_url.toString():
+            return False                                  # 확인해 보니 6초 내내 막혀 있었음 → 다시 시도해도 소용없음
+        self.retry_wait = True
+        gap = STREAM_RETRY[self.stream_tries]
+        self.stream_tries += 1
+        self.status.setText(f"스트리밍 연결 중 (다시 시도 {self.stream_tries}/{len(STREAM_RETRY)})")
+        src, u = self.src, self.stream_url
+
+        def again():
+            self.retry_wait = False
+            if self.src == src and self.mode == "stream" and not self.fell_back and not self.got_frame and self.player:
+                self.player.setSource(QUrl())
+                self.seek_on_load = self.seek_on_load if self.seek_on_load is not None else self.tl.a
+                self.player.setSource(u)
+                self.player.setPosition(self.seek_on_load)
+                self.player.pause()                     # 멈춘 상태로 첫 화면을 띄움
+        QTimer.singleShot(int(gap * 1000), again)
+        return True
+
+    def ask_full_load(self, dur, s, e):
+        """스트리밍이 막혀 미리보기본을 받아야 하는데 영상이 길 때: 구간만 받을지 전체를 받을지. True = 전체"""
+        box = QMessageBox(self)
+        box.setWindowTitle("미리보기 받기")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(f"스트리밍으로 바로 열 수 없어 미리보기(360p)를 받아야 합니다.\n"
+                    f"{fmt_t(dur).split('.')[0]} 길이라 전체를 받으면 오래 걸려요.")
+        box.setInformativeText(f"· 한두 장면만 필요하면  →  구간만: {fmt_t(s).split('.')[0]}부터 {int(e - s)}초만 받기\n"
+                               "· 여러 장면을 자를 거면  →  전체: 한 번만 기다리면 계속 자를 수 있어요\n"
+                               "  (구간 위치는 위쪽 [시작]·[길이]로 정합니다)")
+        box.setStyleSheet("QLabel#qt_msgbox_label, QLabel#qt_msgbox_informativelabel { min-width: 500px; }")  # 줄이 어색하게 꺾이지 않게
+        part = box.addButton("구간만 받기", QMessageBox.ButtonRole.AcceptRole)
+        full = box.addButton("전체 받기", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(part)
+        box.setEscapeButton(cancel)                       # 창을 닫거나 Esc = 취소 (아무것도 받지 않음)
+        box.exec()
+        c = box.clickedButton()
+        return True if c is full else (False if c is part else None)
 
     def flash_load_fields(self):
         hl = f"border: 2px solid {C_WARN};"
@@ -2097,9 +2564,9 @@ class VideoEditor(QMainWindow):
         QTimer.singleShot(4000, lambda: [w.setStyleSheet("") for w in (self.ed_start, self.sp_len)])
 
     def load_section(self, url, j, s, e):
-        """긴 영상: 시작~끝 구간만 720p로 받아 미리보기 (타임라인·IN/OUT은 원본 시간 기준, 내보내기는 저장 화질로 다시 받음)"""
+        """스트리밍이 막힌 긴 영상: 시작~끝 구간만 360p로 받아 미리보기 (타임라인·IN/OUT은 원본 시간 기준, 내보내기는 저장 화질로 다시 받음)"""
         CACHE.mkdir(parents=True, exist_ok=True)
-        key = cache_key(url, s, e, "p720")
+        key = cache_key(url, s, e, "p360")
         out = CACHE / f"{key}.mp4"
         title = j.get("title") or video_id(url) or url
         self.src_maxh = max([int(f.get("height") or 0) for f in (j.get("formats") or [])] + [int(j.get("height") or 0)])
@@ -2108,7 +2575,7 @@ class VideoEditor(QMainWindow):
             if not out.exists():
                 return self.dl_fail(code, "구간 불러오기")
             info = probe(self.ff, out)
-            self.q_reason = f"{fmt_t(s)} – {fmt_t(e)} 구간만 불러옴"
+            self.q_reason = f"스트리밍이 막혀 {fmt_t(s)} – {fmt_t(e)} 구간만 360p로 받음"
             self.fell_back = True                 # 로컬 파일이라 스트리밍 감시 불필요
             if self.pending and self.pending[0] is not None and s <= self.pending[0] <= e:
                 pass
@@ -2119,8 +2586,8 @@ class VideoEditor(QMainWindow):
         if out.exists():
             return go()
         js, jsargs = js_runtime()
-        self.run_ytdlp(ytdlp_args(url, s, e, 720, CACHE / f"{key}.%(ext)s", self.ffdir, jsargs),
-                       f"구간 불러오는 중  {fmt_t(s)} – {fmt_t(e)}", go)
+        self.run_ytdlp(ytdlp_args(url, s, e, 360, CACHE / f"{key}.%(ext)s", self.ffdir, jsargs),
+                       f"미리보기 구간 받는 중  {fmt_t(s)} – {fmt_t(e)}", go, 0.35, 1.0, max(5.0, (e - s) / 10))
 
     def stream_watchdog(self, url):
         if self.mode == "stream" and self.src == url and not self.got_frame and not self.fell_back:
@@ -2135,6 +2602,22 @@ class VideoEditor(QMainWindow):
             self.player.stop()
         if self.tl.b > self.tl.a and self.src == url:
             self.pending = (self.tl.a / 1000, self.tl.b / 1000)
+        j = getattr(self, "load_j", None) or {}
+        dur = float(j.get("duration") or self.info.get("dur") or 0)
+        _u, start, length = getattr(self, "load_req", (url, 0.0, 0))
+        if length > 0 or dur > LONG_VIDEO:              # 긴 영상은 [시작] 근처만 받을지 물음, [길이]를 정했으면 바로 그 구간
+            s = min(start, max(0.0, dur - 1)) if dur else start
+            e = min(s + (length or 60), dur) if dur else s + (length or 60)
+            choice = False if length > 0 else self.ask_full_load(dur, s, e)
+            if choice is None:
+                if self.player:
+                    self.player.stop()
+                self.end_buffer()
+                self.prog.stop()
+                return self.set_status("취소했습니다 — 다시 [열기]를 누르면 스트리밍부터 다시 시도합니다", "warn")
+            if choice is False:
+                self.pending = (s, s + length if length > 0 else None) if self.pending is None else self.pending
+                return self.load_section(url, j, s, e)
         CACHE.mkdir(parents=True, exist_ok=True)
         key = f"{video_id(url) or safe(url, 40)}_preview360"
         out = CACHE / f"{key}.mp4"
@@ -2150,7 +2633,7 @@ class VideoEditor(QMainWindow):
             return go()
         js, jsargs = js_runtime()
         self.run_ytdlp(ytdlp_args(url, None, None, 360, CACHE / f"{key}.%(ext)s", self.ffdir, jsargs),
-                       "스트리밍이 막혀 360p 미리보기를 받는 중", go)
+                       "스트리밍이 막혀 360p 미리보기를 받는 중", go, 0.35, 1.0, 40.0)
 
     def install_ytdlp(self):
         self.proc = QProcess(self)
@@ -2203,7 +2686,7 @@ class VideoEditor(QMainWindow):
             return self.set_status("영상 정보를 읽지 못했습니다: " + path, "err")
         self.start_media("file", path, QUrl.fromLocalFile(path), info, Path(path).name)
 
-    def start_media(self, mode, src, media, info, title, badge=None, crop=None, offset=0.0):
+    def start_media(self, mode, src, media, info, title, badge=None, crop=None, offset=0.0, delay=0.0, gate=None):
         """mode: file = 로컬 파일에서 바로 자름 / stream = 유튜브(내보낼 때 구간만 저장 화질로 받음)
         offset: 구간만 불러온 경우 그 구간의 원본 시작 시간(초). 타임라인 0 = 원본 offset초"""
         self.mode, self.src, self.info, self.offset = mode, src, info, float(offset)
@@ -2232,10 +2715,32 @@ class VideoEditor(QMainWindow):
             self.tl.fit_range()
         self.seek_on_load = a
         if self.player:
-            self.player.setSource(media)
-            self.player.setPosition(a)
-            self.player.pause()
+            def go():
+                if self.src == src and self.mode == mode:
+                    self.player.setSource(media)
+                    self.player.setPosition(a)
+                    self.player.pause()
+            self.player.setSource(QUrl())
+            if mode == "stream" and self.thumb and video_id(src or "") == self.thumb[0]:
+                self.view.show_image(self.thumb[1])       # 첫 화면이 올 때까지 썸네일
+            if gate is not None and not gate():          # 열릴 때까지 50ms마다 확인 (최대 7초, 그 뒤엔 그냥 시도)
+                t_gate = time.time()
+
+                def poll():
+                    if self.src != src:
+                        return
+                    if gate() or time.time() - t_gate > 7:
+                        return go()
+                    self.status.setText("스트리밍 연결 중")
+                    QTimer.singleShot(50, poll)
+                QTimer.singleShot(50, poll)
+            else:
+                QTimer.singleShot(int(delay * 1000), go) if delay > 0.05 else go()
         is_http = media.scheme().startswith("http")
+        if is_http:
+            self.begin_buffer()
+        elif self.prog.isVisible() and not self.proc:
+            self.prog.finish()
         self.lb_badge.setText(badge or ("STREAM" if is_http else ("FILE" if mode == "file" else "PREVIEW")))
         self.lb_badge.show()
         self.lb_title.setText(title)
@@ -2257,8 +2762,8 @@ class VideoEditor(QMainWindow):
         maxh = getattr(self, "src_maxh", 0) or save_h
         target = min(save_h, maxh)
         if ph < target and ph < 720:
-            self.lb_q.setObjectName("qwarn")
-            self.lb_q.setText(f"⚠ 미리보기 {ph}p (저화질)  ·  저장은 {target}p로 받습니다")
+            self.lb_q.setObjectName("qok")
+            self.lb_q.setText(f"미리보기 {ph}p (빠른 로드)  ·  저장은 {target}p로 받습니다")
             self.lb_q.setToolTip(getattr(self, "q_reason", "") + f"\n원본 최고 화질: {maxh}p · 크롭 위치는 같은 비율로 적용됩니다")
         elif maxh < save_h:
             self.lb_q.setObjectName("qwarn")
@@ -2273,6 +2778,40 @@ class VideoEditor(QMainWindow):
         self.lb_q.show()
 
     # ---------------- 재생
+    def begin_buffer(self):
+        """스트리밍 연결~첫 화면까지: 진행 바 0.35~1 (플레이어 버퍼 진행률 + 예상 시간)"""
+        self.buffering, self.buf_t0 = True, time.time()
+        if not self.prog.isVisible():
+            self.prog.start()
+            self.prog.set_target(0.35)
+        self.status.setText("스트리밍 연결 중")
+        self.buf_timer = getattr(self, "buf_timer", None) or QTimer(self)
+        try:
+            self.buf_timer.timeout.disconnect()
+        except TypeError:
+            pass
+        self.buf_timer.timeout.connect(self.buffer_tick)
+        self.buf_timer.start(150)
+
+    def buffer_tick(self):
+        if not getattr(self, "buffering", False):
+            return self.buf_timer.stop()
+        el = time.time() - self.buf_t0
+        bp = self.player.bufferProgress() if self.player else 0.0
+        k = max(bp, 0.9 * (1 - math.exp(-el / 5.0)))
+        self.prog.set_target(0.35 + 0.65 * k)
+        if self.got_frame or el > 30:
+            self.end_buffer()
+
+    def end_buffer(self):
+        if getattr(self, "buffering", False):
+            self.buffering = False
+            self.buf_timer.stop()
+            if not self.proc:
+                self.prog.finish()
+            if self.got_frame and self.status.text().startswith("스트리밍 연결 중"):
+                self.set_status("불러옴 — 구간을 고르고 내보내세요 (I / O)", "ok")
+
     def on_frame(self, frame):
         img = frame.toImage()
         if not img.isNull():
@@ -2281,6 +2820,8 @@ class VideoEditor(QMainWindow):
 
     def on_error(self, _e, msg):
         if self.mode == "stream" and not self.fell_back:
+            if self.retry_stream():
+                return
             return self.fallback_preview(self.src)
         self.set_status("재생 오류: " + msg, "err")
 
@@ -2307,7 +2848,8 @@ class VideoEditor(QMainWindow):
             self.player.setPosition(self.seek_on_load)
             self.seek_on_load = None
         elif s == QMediaPlayer.MediaStatus.InvalidMedia and self.mode == "stream" and not self.fell_back:
-            self.fallback_preview(self.src)
+            if not self.retry_stream():
+                self.fallback_preview(self.src)
         if s == QMediaPlayer.MediaStatus.EndOfMedia and self.chk_loop.isChecked():
             self.player.setPosition(self.tl.a)
             self.player.play()
@@ -2686,6 +3228,11 @@ class VideoEditor(QMainWindow):
         save_settings(self.st)
         if self.proc:
             self.proc.kill()
+        if self.pf:
+            self.pf.kill()
+        self.ysrv.stop()
+        if self.probe:
+            self.probe["stop"] = True
         super().closeEvent(e)
 
 

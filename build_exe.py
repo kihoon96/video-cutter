@@ -13,7 +13,7 @@ PY = VENV / "Scripts" / "python.exe"
 DIST = HERE / "dist"
 EXE = DIST / "VideoCutter.exe"
 ONEDIR = B / "onedir"
-URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+URL = "https://www.youtube.com/watch?v=qli7Kb6mIno"   # 점검용: 몬헌 와일즈 리오레우스 moveset
 
 SPEC = r'''# -*- mode: python ; coding: utf-8 -*-
 import os
@@ -99,6 +99,10 @@ shutil.copy2(EXE, exe)
 # 점검용 실행은 진짜 사용자 설정(%LOCALAPPDATA%\VideoCutter)을 건드리지 않게 임시 LOCALAPPDATA 사용
 TENV = dict(os.environ, LOCALAPPDATA=str(tmp / "localappdata"))
 (tmp / "localappdata").mkdir()
+# 캐시도 임시 폴더로 (CLI 점검이 진짜 문서\VideoCutter Cache에 쓰지 않게) + 첫 실행 안내창 건너뛰기
+_st = tmp / "localappdata" / "VideoCutter" / "settings.json"
+_st.parent.mkdir(parents=True, exist_ok=True)
+_st.write_text(json.dumps({"cache_dir": str(tmp / "cache")}), encoding="utf-8")
 r = run([exe, "--yt-dlp", "--version"], capture_output=True, text=True, timeout=180, env=TENV)
 ok["yt-dlp 내장"] = r.stdout.strip() or r.stderr[-300:]
 r = run([exe, "--yt-dlp", "--no-warnings", "-j", "-f", "18/b", URL], capture_output=True, text=True, encoding="utf-8",
@@ -115,11 +119,6 @@ clips = sorted(out.glob("*.mp4")) if out.exists() else []
 ok["CLI 구간 받기+자르기"] = f"OK {clips[0].name} {clips[0].stat().st_size // 1024}KB" if clips else f"실패 code {r.returncode}"
 
 # 시작 시간: 실행 → 창이 보일 때까지 (1파일은 실행할 때마다 임시 폴더에 풀기 때문에 이 시간이 늘어남)
-_st = tmp / "localappdata" / "VideoCutter" / "settings.json"
-_st.parent.mkdir(parents=True, exist_ok=True)
-_d = json.loads(_st.read_text(encoding="utf-8")) if _st.exists() else {}
-_d["cache_dir"] = str(tmp / "cache")                                   # 첫 실행 안내창 건너뛰기
-_st.write_text(json.dumps(_d), encoding="utf-8")
 times = []
 t_start = time.time()
 for i in range(3):
