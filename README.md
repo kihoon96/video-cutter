@@ -11,6 +11,7 @@
 - **구간 편집**: 줌 타임라인(휠 확대, Shift+휠 이동), IN/OUT 손잡이, 구간 반복 재생, 유튜브식 이동(←/→ 5초, , . 1프레임), 왼쪽 아래 시간칸에 1:23 입력 → 그 지점 + 주변 구간. 단축키 J/K/L, I/O, R, F, T.
 - **크롭**: 화면 위에서 드래그로 영역 지정, 마지막 크롭 기억. 레터박스 영상도 정확히 처리.
 - **저장**: 저장 창 없이 바로 MP4/GIF로 저장 + 클립보드에 파일 복사(팀즈·노션에 Ctrl+V). 보스별 저장 폴더 기억, 자동 파일 이름(`보스_메모.mp4`, 메모가 없으면 `보스_01.mp4`).
+- **속도 배율**: x0.5처럼 느리게/빠르게 내보내기(MP4·GIF, 소리도 같은 배율). '배율표시'를 켜면 좌상단에 `x0.5 Speed`를 크고 흰 글씨로(미리보기에도 표시).
 - **저장된 클립 패널**: 저장 폴더의 클립 목록·썸네일·재생, 클립을 편집 소스로 다시 불러오기.
 - **캐시**: 3일 지난 캐시는 실행할 때 자동 삭제, 화면에서 크기 확인·비우기·폴더 변경.
 - **옵션 기억**: MP4 소리 빼기(기본 켬), GIF fps/폭, 저장 화질, 반복, 패널 열림 등.
@@ -37,7 +38,7 @@ Video_Cutter.bat          (창이 안 뜨면 Video_Cutter_오류확인.bat)
 
 ### CLI
 ```
-py -3 Video_Cutter.py --url "https://youtu.be/ID" --start 1:23.5 --end 1:29 --boss 보스 --name 메모 [--gif] [--crop last|none|x,y,w,h] [--mute] [--height 1080]
+py -3 Video_Cutter.py --url "https://youtu.be/ID" --start 1:23.5 --end 1:29 --boss 보스 --name 메모 [--gif] [--crop last|none|x,y,w,h] [--mute] [--height 1080] [--speed 0.5 [--speed-label]]
 py -3 Video_Cutter.py --url ... --start ... --end ... --gui     (그 구간을 잡아 둔 채 GUI 열기)
 ```
 

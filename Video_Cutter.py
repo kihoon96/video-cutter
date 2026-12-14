@@ -8,9 +8,10 @@ GUI
   - 아래 타임라인에서 시작/끝 손잡이를 끌거나 I / O 키. Space = 구간 반복 재생.
   - 화면 위 파란 사각형으로 크롭(빈 곳 드래그 = 새로 그리기, 더블클릭 = 전체).
   - 보스 이름을 고르면 그 보스의 저장 폴더가 자동으로 잡힙니다. 내보낸 파일은 클립보드에 복사됩니다.
+  - 옵션 '속도 배율'을 켜면 x0.5 등으로 느리게/빠르게 내보내고, '배율표시'로 좌상단에 "x0.5 Speed"를 넣습니다.
 
 CLI (대화로 요청할 때 Claude가 씀)
-  py -3 Video_Cutter.py --url "https://youtu.be/ID" --start 1:23.5 --end 1:29 --boss 마르기트 --name 지연내려찍기 [--gif] [--crop last|none|x,y,w,h] [--mute]
+  py -3 Video_Cutter.py --url "https://youtu.be/ID" --start 1:23.5 --end 1:29 --boss 마르기트 --name 지연내려찍기 [--gif] [--crop last|none|x,y,w,h] [--mute] [--speed 0.5 [--speed-label]]
   py -3 Video_Cutter.py --url ... --start ... --end ... --gui     (그 구간을 잡아 둔 채로 GUI 열기)
 
 필요: PyQt6(QtMultimedia 포함), imageio-ffmpeg(또는 PATH의 ffmpeg), 유튜브는 yt-dlp + JS 런타임(Node 22+ 또는 Deno)
@@ -183,6 +184,9 @@ def load_settings():
     d.setdefault("copy_clip", True)
     d.setdefault("loop", True)
     d.setdefault("show_clips", False)
+    d.setdefault("speed_on", False)
+    d.setdefault("speed", 0.5)
+    d.setdefault("speed_label", True)
     if d.get("cache_dir"):
         set_cache(d["cache_dir"])
     return d
@@ -417,26 +421,88 @@ def cache_key(url, s, e, height):
     return f"{vid}_{rng}_{height}"
 
 
-def export_args(src, s, dur, crop, out, kind, mute, has_audio, gif_fps=12, gif_w=720):
-    """crop = (x,y,w,h) 픽셀 또는 None"""
+def parse_speed(v):
+    """'0.5' / 'x0.5' / '50%' -> 0.5. 범위 0.1~4, 잘못되면 None"""
+    t = str(v or "").strip().lower().lstrip("x×").rstrip("x× ").strip()
+    try:
+        k = float(t[:-1]) / 100 if t.endswith("%") else float(t)
+    except ValueError:
+        return None
+    return k if 0.1 <= k <= 4 else None
+
+
+def speed_text(k):
+    return f"x{k:g} Speed"
+
+
+def atempo(k):
+    """오디오 속도: 구형 ffmpeg도 되도록 0.5~2 단위로 나눠 이어 붙임"""
+    parts = []
+    while k < 0.5:
+        parts.append(0.5)
+        k /= 0.5
+    while k > 2.0:
+        parts.append(2.0)
+        k /= 2.0
+    return ",".join(f"atempo={x:.6g}" for x in parts + [k])
+
+
+def export_args(src, s, dur, crop, out, kind, mute, has_audio, gif_fps=12, gif_w=720, speed=1.0, label=None, fps=30.0):
+    """crop = (x,y,w,h) 픽셀 또는 None. speed = 재생 배율(0.5 = 느리게). label = 크롭 결과와 같은 크기의 투명 PNG(배율표시)"""
+    speed = speed or 1.0
     a = ["-y", "-hide_banner", "-loglevel", "error", "-ss", f"{s:.3f}", "-t", f"{dur:.3f}", "-i", str(src)]
+    if label:
+        a += ["-i", str(label)]
     vf = []
     if crop:
         x, y, w, h = crop
         vf.append(f"crop={w}:{h}:{x}:{y}")
+    if speed != 1:
+        vf.append(f"setpts=PTS/{speed:.6g}")
+    g = "[0:v]" + (",".join(vf) or "null")
+    if label:
+        g += "[v0];[v0][1:v]overlay=0:0"
     if kind == "gif":
-        vf += [f"fps={gif_fps}"]
+        g += f",fps={gif_fps}"
         if gif_w:
-            vf.append(f"scale='min({gif_w},iw)':-1:flags=lanczos")
-        f = ",".join(vf) + ",split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a"
-        a += ["-vf", f, "-loop", "0", str(out)]
+            g += f",scale='min({gif_w},iw)':-1:flags=lanczos"
+        g += ",split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a[vout]"
+        a += ["-filter_complex", g, "-map", "[vout]", "-loop", "0", str(out)]
+        return a
+    sound = has_audio and not mute
+    if sound and speed != 1:
+        g += f"[vout];[0:a:0]{atempo(speed)}[aout]"
     else:
-        if vf:
-            a += ["-vf", ",".join(vf)]
-        a += ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"]
-        a += ["-an"] if (mute or not has_audio) else ["-c:a", "aac", "-b:a", "192k"]
-        a += ["-movflags", "+faststart", str(out)]
+        g += "[vout]"
+    a += ["-filter_complex", g, "-map", "[vout]"]
+    if sound:
+        a += ["-map", "[aout]" if speed != 1 else "0:a:0"]
+    if speed != 1:                      # 프레임 수를 원본 fps로 고정 (느리게 = 프레임 반복, 빠르게 = 솎기)
+        a += ["-r", f"{fps or 30:.6g}"]
+    a += ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"]
+    a += ["-c:a", "aac", "-b:a", "192k"] if sound else ["-an"]
+    a += ["-movflags", "+faststart", str(out)]
     return a
+
+
+def out_size(crop, info):
+    """오버레이(배율표시)를 그릴 프레임 크기 = 크롭 결과 크기"""
+    return (crop[2], crop[3]) if crop else (int(info["w"]), int(info["h"]))
+
+
+def make_label_png(text, w, h, path):
+    """배율표시를 영상과 같은 크기의 투명 PNG로 (ffmpeg drawtext/폰트 의존 없이 Qt로 그림)"""
+    from PyQt6.QtGui import QGuiApplication
+    if QGuiApplication.instance() is None:          # CLI: 글꼴 렌더링에만 필요
+        globals()["_qapp"] = QGuiApplication(sys.argv[:1])
+    img = QImage(int(w), int(h), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(0)
+    p = QPainter(img)
+    draw_speed_label(p, QRectF(0, 0, w, h), text)
+    p.end()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    img.save(str(path), "PNG")
+    return Path(path)
 
 
 def crop_px(norm, vw, vh):
@@ -500,6 +566,15 @@ def run_cli(a):
         v = [float(x) for x in a.crop.split(",")]
         norm = v if max(v) <= 1 else [v[0] / info["w"], v[1] / info["h"], v[2] / info["w"], v[3] / info["h"]]
     crop = crop_px(norm, info["w"], info["h"])
+    speed = 1.0
+    if a.speed not in (None, ""):
+        speed = parse_speed(a.speed)
+        if speed is None:
+            sys.exit("--speed 는 0.1~4 사이 (예: 0.5, x0.25, 50%)")
+    label = None
+    if a.speed_label and speed != 1:
+        w, h = out_size(crop, info)
+        label = make_label_png(speed_text(speed), w, h, CACHE / f"label_{w}x{h}_{speed:g}.png")
     out_dir = Path(a.out_dir or folder_for(st, a.boss))
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = "_".join(x for x in (safe(a.boss), safe(a.name)) if x) or "clip"
@@ -507,7 +582,8 @@ def run_cli(a):
     for kind in (["mp4"] + (["gif"] if a.gif else [])):
         out = next_name(out_dir, stem, kind, numbered=not safe(a.name))
         r = subprocess.run([ff, *export_args(src, t0, min(dur, info["dur"] - t0 if info["dur"] else dur), crop, out,
-                                             kind, a.mute, info["audio"], st["gif_fps"], st["gif_w"])])
+                                             kind, a.mute, info["audio"], st["gif_fps"], st["gif_w"],
+                                             speed, label, info["fps"])])
         if r.returncode:
             sys.exit(f"{kind} 변환 실패")
         outs.append(out)
@@ -520,7 +596,7 @@ def run_cli(a):
 # ============================================================ GUI
 from PyQt6.QtCore import (QFileSystemWatcher, QMimeData, QPoint, QPointF, QProcess, QRect, QRectF, QSize, Qt,  # noqa: E402
                           QTimer, QUrl, pyqtSignal, QObject, QEvent)
-from PyQt6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QLinearGradient, QMovie,  # noqa: E402
+from PyQt6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFontMetricsF, QIcon, QImage, QKeySequence, QLinearGradient, QMovie,  # noqa: E402
                          QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut)
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,  # noqa: E402
                              QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
@@ -617,6 +693,29 @@ QMenu {{ background: {PANEL2}; border: 1px solid {LINE}; padding: 4px; border-ra
 QMenu::item {{ padding: 6px 14px; border-radius: 5px; }}
 QMenu::item:selected {{ background: #2f4166; }}
 """
+
+
+# ---------------- 배율표시 (내보내기 PNG와 미리보기가 같은 함수로 그림)
+def draw_speed_label(p, r, text):
+    """r(영상 영역) 좌상단에 크고 흰 세리프 굵은 글씨. 크기는 영역 높이(세로로 긴 크롭이면 폭) 기준"""
+    base = min(r.height(), r.width() * 9 / 16)
+    px = max(12.0, base * 0.075)
+    f = QFont()
+    f.setFamilies(["Times New Roman", "Georgia", "DejaVu Serif", "serif"])
+    f.setStyleHint(QFont.StyleHint.Serif)
+    f.setPixelSize(round(px))
+    f.setBold(True)
+    fm = QFontMetricsF(f)
+    path = QPainterPath()
+    path.addText(QPointF(r.x() + px * 0.3, r.y() + px * 0.15 + fm.ascent()), f, text)
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setClipRect(r)
+    p.setPen(Qt.PenStyle.NoPen)
+    sh = max(1.0, px * 0.05)
+    p.fillPath(path.translated(sh, sh), QColor(0, 0, 0, 150))    # 밝은 장면에서도 읽히게 옅은 그림자
+    p.fillPath(path, QColor("white"))
+    p.restore()
 
 
 # ---------------- 아이콘 (폰트에 의존하지 않도록 직접 그림)
@@ -1101,6 +1200,7 @@ class CropOverlay(QWidget):
         self.crop = QRect(self.bounds)
         self.mode, self.p0, self.r0 = None, QPoint(), QRect()
         self.hover = None
+        self.label = ""          # 배율표시 미리보기 (내보낼 때와 같은 위치·크기)
 
     def norm(self):
         b, c = self.bounds, self.crop
@@ -1144,6 +1244,8 @@ class CropOverlay(QWidget):
             inner = QPainterPath()
             inner.addRect(QRectF(c))
             p.fillPath(outer.subtracted(inner), QColor(0, 0, 0, 150))
+        if self.label:
+            draw_speed_label(p, QRectF(c), self.label)
         active = self.mode is not None or self.hover is not None
         if True:   # 전체 화면이어도 크롭 테두리·손잡이는 항상 보이게
             if active:
@@ -2155,6 +2257,27 @@ class VideoEditor(QMainWindow):
         self.chk_mute = QCheckBox("MP4 소리 빼기")
         self.chk_mute.setChecked(bool(self.st["mute"]))
         I.addWidget(self.chk_mute)
+        sr = QHBoxLayout()
+        sr.setSpacing(8)
+        self.chk_speed = QCheckBox("속도 배율")
+        self.chk_speed.setToolTip("MP4·GIF를 느리게/빠르게 내보내기 (구간 길이 ÷ 배율 = 결과 길이). 소리도 같이 늘어남")
+        self.chk_speed.setChecked(bool(self.st["speed_on"]))
+        self.cb_speed = QComboBox()
+        self.cb_speed.setEditable(True)
+        self.cb_speed.addItems(["x0.1", "x0.25", "x0.5", "x0.75", "x1.25", "x1.5", "x2"])
+        self.cb_speed.setCurrentText(f"x{float(self.st['speed']):g}")
+        self.cb_speed.setToolTip("목록에 없으면 직접 입력 (0.1~4, 예: x0.3)")
+        sr.addWidget(self.chk_speed)
+        sr.addWidget(self.cb_speed, 1)
+        I.addLayout(sr)
+        self.chk_slabel = QCheckBox("배율표시")
+        self.chk_slabel.setToolTip("영상 좌상단에 'x0.5 Speed'처럼 크고 흰 글씨로 표시 (미리보기 화면에 보이는 그대로)")
+        self.chk_slabel.setChecked(bool(self.st["speed_label"]))
+        I.addWidget(self.chk_slabel)
+        self.chk_speed.toggled.connect(self.speed_ui)
+        self.chk_slabel.toggled.connect(self.speed_ui)
+        self.cb_speed.currentTextChanged.connect(self.speed_ui)
+        self.cb_speed.lineEdit().editingFinished.connect(self.speed_fix)
         gr = QHBoxLayout()
         gr.addWidget(lab("GIF", "mut"))
         self.sp_fps = QSpinBox()
@@ -2172,7 +2295,7 @@ class VideoEditor(QMainWindow):
         self.chk_copy.setToolTip("팀즈 · 노션 · 탐색기에 Ctrl+V로 바로 붙이기")
         self.chk_copy.setChecked(bool(self.st["copy_clip"]))
         I.addWidget(self.chk_copy)
-        for w in (self.chk_mute, self.chk_copy):
+        for w in (self.chk_mute, self.chk_copy, self.chk_speed, self.chk_slabel):
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             w.setCursor(Qt.CursorShape.PointingHandCursor)
         I.addWidget(sep())
@@ -2261,6 +2384,7 @@ class VideoEditor(QMainWindow):
         for sig in (self.chk_mute.toggled, self.chk_copy.toggled, self.chk_loop.toggled, self.sp_fps.valueChanged,
                     self.cb_gw.currentTextChanged, self.cb_h.currentTextChanged):
             sig.connect(self.save_opts)
+        self.speed_ui()
         if self.st["show_clips"] and self.width() >= 1400:   # 좁은 화면에선 처음엔 접어 둠 (설정은 그대로)
             QTimer.singleShot(0, lambda: self.clips.show_panel(True))
         self.update_cache_label()
@@ -2278,8 +2402,35 @@ class VideoEditor(QMainWindow):
         gw = self.cb_gw.currentText()
         self.st.update(mute=self.chk_mute.isChecked(), copy_clip=self.chk_copy.isChecked(),
                        loop=self.chk_loop.isChecked(), gif_fps=self.sp_fps.value(),
-                       gif_w=int(gw) if gw.isdigit() else 0, height=self.cb_h.currentText())
+                       gif_w=int(gw) if gw.isdigit() else 0, height=self.cb_h.currentText(),
+                       speed_on=self.chk_speed.isChecked(), speed_label=self.chk_slabel.isChecked())
+        k = parse_speed(self.cb_speed.currentText())
+        if k:
+            self.st["speed"] = k
         save_settings(self.st)
+
+    def speed(self):
+        """내보낼 배율 (꺼져 있거나 잘못 입력이면 1)"""
+        return (parse_speed(self.cb_speed.currentText()) or 1.0) if self.chk_speed.isChecked() else 1.0
+
+    def speed_ui(self, *_):
+        """배율 옵션을 켰을 때만 배율 칸·배율표시 토글이 보임. 배율표시는 화면에 미리 그려 줌"""
+        on = self.chk_speed.isChecked()
+        self.cb_speed.setVisible(on)
+        self.chk_slabel.setVisible(on)
+        k = parse_speed(self.cb_speed.currentText())
+        self.chk_slabel.setText(f"배율표시  ({speed_text(k)})" if k else "배율표시")
+        self.view.overlay.label = speed_text(k) if (on and k and k != 1 and self.chk_slabel.isChecked()) else ""
+        self.view.overlay.update()
+        if hasattr(self, "status"):
+            self.save_opts()
+
+    def speed_fix(self):
+        """직접 입력한 배율을 x0.3 형태로 정리 (잘못되면 마지막 값으로)"""
+        k = parse_speed(self.cb_speed.currentText())
+        self.cb_speed.setCurrentText(f"x{(k or float(self.st['speed'])):g}")
+        if not k:
+            self.set_status("배율은 0.1 ~ 4 사이로 입력하세요 (예: x0.5)", "warn")
 
     def compact_transport(self, w):
         if not getattr(self, "_tc_w", 0):          # 시간 표시 글꼴(QSS)이 적용된 뒤 실제 글자 폭만큼 자리 확보
@@ -2379,6 +2530,10 @@ class VideoEditor(QMainWindow):
 
     # ---------------- 불러오기
     def apply_preset(self, p):
+        if p.get("speed"):
+            self.cb_speed.setCurrentText(f"x{p['speed']:g}")
+            self.chk_speed.setChecked(p["speed"] != 1)
+            self.chk_slabel.setChecked(bool(p.get("speed_label")))
         if p.get("boss"):
             self.cb_boss.setCurrentText(p["boss"])
         if p.get("name"):
@@ -3243,6 +3398,7 @@ class VideoEditor(QMainWindow):
         if boss and self.cb_boss.findText(boss) < 0:
             self.cb_boss.insertItem(0, boss)
         job = dict(kind=kind, norm=norm, gw=gw, fps=self.sp_fps.value(), mute=self.chk_mute.isChecked(),
+                   speed=self.speed(), label=self.chk_slabel.isChecked(),
                    folder=self.folder, stem=self.stem(), boss=boss, name=self.ed_name.text().strip(),
                    src=self.src if self.mode == "stream" else (self.st["clips"].get(str(self.src), {}).get("src") or str(self.src)),
                    a=round(a, 3), b=round(b, 3))
@@ -3268,11 +3424,16 @@ class VideoEditor(QMainWindow):
         crop = crop_px(job["norm"], info["w"], info["h"])
         Path(job["folder"]).mkdir(parents=True, exist_ok=True)
         out = next_name(job["folder"], job["stem"], job["kind"], not safe(job["name"]))
-        args = export_args(src, t0, dur, crop, out, job["kind"], job["mute"], info["audio"], job["fps"], job["gw"])
+        k, label = job["speed"], None
+        if k != 1 and job["label"]:
+            w, h = out_size(crop, info)
+            label = make_label_png(speed_text(k), w, h, CACHE / f"label_{w}x{h}_{k:g}.png")
+        args = export_args(src, t0, dur, crop, out, job["kind"], job["mute"], info["audio"], job["fps"], job["gw"],
+                           k, label, info["fps"])
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.finished.connect(lambda code, _s: self.export_done(code, out, job))
-        self.busy(f"{job['kind'].upper()} 만드는 중  →  {out.name}")
+        self.busy(f"{job['kind'].upper()} 만드는 중{f'  (x{k:g})' if k != 1 else ''}  →  {out.name}")
         self.proc.start(self.ff, args)
 
     def export_done(self, code, out, job=None):
@@ -3395,6 +3556,8 @@ def main():
     ap.add_argument("--gif", action="store_true")
     ap.add_argument("--mute", action="store_true")
     ap.add_argument("--height", default="1080")
+    ap.add_argument("--speed", help="속도 배율 (0.5 = 절반 속도). 0.1~4, x0.5·50%% 형식도 됨")
+    ap.add_argument("--speed-label", action="store_true", help="좌상단에 'x0.5 Speed' 배율표시")
     ap.add_argument("--out-dir")
     ap.add_argument("--gui", action="store_true", help="만들지 않고 그 구간을 잡아 둔 채 GUI 열기")
     a = ap.parse_args()
@@ -3415,7 +3578,8 @@ def main():
     app.installEventFilter(app._frame)
     preset = None
     if a.url or a.file:
-        preset = {"url": a.url, "file": a.file, "s": parse_t(a.start), "e": parse_t(a.end), "boss": a.boss, "name": a.name}
+        preset = {"url": a.url, "file": a.file, "s": parse_t(a.start), "e": parse_t(a.end), "boss": a.boss, "name": a.name,
+                  "speed": parse_speed(a.speed) if a.speed else None, "speed_label": a.speed_label}
     win = VideoEditor(preset)
     win.show()
     sys.exit(app.exec())
